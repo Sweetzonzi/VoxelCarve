@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/media/icon_512.png" width="160" alt="VoxelCarve Logo" />
+</p>
+
 # VoxelCarve — Sub-Voxel Terrain Destruction Library
 
 ![Minecraft](https://img.shields.io/badge/Minecraft-1.21.1-green)
@@ -113,6 +117,7 @@ var result = TerrainVoxelDamage.carveField(serverLevel, field, profile);
 - Alternatively use `VoxelFieldCarve.fromCorners(sampler)`. Return a signed margin in blocks, positive inside the cut. Subtract world coordinates before converting to float. Each unique node is sampled once, quantized in 1/64 block units and clamped to ±127.
 - Use `VoxelMath.computeFieldDelta` for raw per-block deltas or `VoxelCarveCollector.enqueueField` for deferred processing against current world state. For precomputed spheres and cones use the `VoxelCarveOpMeta` constructors accepting the full profile to preserve the surface.
 - Pruning uses frozen support after the raw cuts and initial collapses. Given the same target baseline, the client needs no neighboring section updates. Common support modes fit in the target index. Exceptional configurations use two extra bytes plus 32 bytes per necessary partial face. Initial tracking still uses snapshots.
+- **Physically-based red-hot cooling (`voxel_carve-client.toml` → `heatCoolingTimeConstantSeconds`, default `4.0s`, `0.0` disables)**: each heat quad carries its own `(T0, 1/τ)` scaled by material thermal inertia (metal > masonry > wood > soil), feature scale, and cavity geometry, evaluated via the closed-form radiation + Newton-cooling Bernoulli solution with zero per-tick simulation or network overhead, automatic ghost-quad pruning on re-carving/block removal, and in-place same-face thermal superposition.
 
 ## Performance Benchmarks
 
