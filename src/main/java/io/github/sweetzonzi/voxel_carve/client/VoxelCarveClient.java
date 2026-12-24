@@ -1,0 +1,61 @@
+package io.github.sweetzonzi.voxel_carve.client;
+
+import net.minecraft.client.renderer.block.BlockModelShaper;
+import net.minecraft.client.resources.model.BakedModel;
+import net.minecraft.client.resources.model.ModelResourceLocation;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.RenderShape;
+import net.minecraft.world.level.block.state.BlockState;
+import net.neoforged.bus.api.IEventBus;
+import net.neoforged.neoforge.client.event.ModelEvent;
+import net.neoforged.neoforge.common.NeoForge;
+import org.jetbrains.annotations.NotNull;
+
+import java.util.IdentityHashMap;
+import java.util.Map;
+
+/**
+ * 客户端模块注册入口（仅在 {@code Dist.CLIENT} 加载）。
+ * <p>
+ * 负责注入客户端网络处理器、基于方块注册表精准包装可渲染方块状态模型，
+ * 并注册客户端 tick 与红热余温叠画渲染监听。
+ */
+public final class VoxelCarveClient {
+
+    private VoxelCarveClient() {
+    }
+
+    /**
+     * 初始化 VoxelCarve 客户端组件（仅在客户端模组构造阶段调用）。
+     *
+     * @param modEventBus 模组事件总线，用于订阅 {@link ModelEvent.ModifyBakingResult}
+     */
+    public static void init(@NotNull IEventBus modEventBus) {
+        ClientVoxelDamage.init();
+        modEventBus.addListener(VoxelCarveClient::onModifyBakingResult);
+        NeoForge.EVENT_BUS.register(ClientVoxelDamage.INSTANCE);
+        NeoForge.EVENT_BUS.register(VoxelHeatOverlayRenderer.INSTANCE);
+    }
+
+    /**
+     * 遍历已注册方块的每个 {@link RenderShape#MODEL} 方块状态，按 {@link BlockModelShaper#stateToModelLocation}
+     * 精准包装为 {@link VoxelDamageBakedModel}（跳过空气、方块实体特殊渲染器、物品与独立模型）。
+     */
+    private static void onModifyBakingResult(ModelEvent.ModifyBakingResult event) {
+        Map<ModelResourceLocation, BakedModel> bakedModels = event.getModels();
+        IdentityHashMap<BakedModel, VoxelDamageBakedModel> sharedWrappers = new IdentityHashMap<>();
+
+        for (Block block : BuiltInRegistries.BLOCK) {
+            for (BlockState state : block.getStateDefinition().getPossibleStates()) {
+                if (state.isAir() || state.getRenderShape() != RenderShape.MODEL) continue;
+                ModelResourceLocation loc = BlockModelShaper.stateToModelLocation(state);
+                BakedModel original = bakedModels.get(loc);
+                if (original == null || original.isCustomRenderer() || original instanceof VoxelDamageBakedModel) {
+                    continue;
+                }
+                bakedModels.put(loc, sharedWrappers.computeIfAbsent(original, VoxelDamageBakedModel::new));
+            }
+        }
+    }
+}

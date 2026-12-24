@@ -1,0 +1,41 @@
+publishing {
+    publications {
+        register('mavenJava', MavenPublication) {
+            from components.java
+            artifactId = "${mod_id}-${minecraft_version}-neoforge"
+            pom {
+                name = mod_name
+                description = mod_description
+                url = 'https://github.com/Sweetzonzi/VoxelCarve'
+                licenses {
+                    license {
+                        name = mod_license
+                    }
+                }
+                developers {
+                    developer {
+                        id = 'sweetzonzi'
+                        name = mod_authors
+                    }
+                }
+                withXml {
+                    def root = asNode()
+                    root.dependencies*.replaceNode {}
+                }
+            }
+        }
+    }
+    repositories {
+        maven {
+            url = "https://maven.sighs.cc/repository/maven-releases/"
+            credentials {
+                username = System.getenv("VOXELCARVE_MAVEN_USER") ?: System.getenv("BALLISTICS_MAVEN_USER")
+                password = System.getenv("VOXELCARVE_MAVEN_PASS") ?: System.getenv("BALLISTICS_MAVEN_PASS")
+            }
+        }
+    }
+}
+
+tasks.withType(GenerateModuleMetadata).configureEach {
+    enabled = false
+}

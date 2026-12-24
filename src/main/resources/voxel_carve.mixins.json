@@ -1,0 +1,17 @@
+{
+  "required": true,
+  "minVersion": "0.8.5",
+  "package": "io.github.sweetzonzi.voxel_carve.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "mixins": [
+    "AbstractArrowVoxelHoleMixin",
+    "BlockGetterVoxelClipMixin",
+    "BlockStateBaseVoxelCollisionMixin",
+    "ClipContextAccessor",
+    "ServerLevelVoxelDamageMixin"
+  ],
+  "client": [],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

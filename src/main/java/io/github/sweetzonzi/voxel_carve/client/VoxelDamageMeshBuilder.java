@@ -1,0 +1,764 @@
+package io.github.sweetzonzi.voxel_carve.client;
+
+import io.github.sweetzonzi.voxel_carve.core.VoxelBitMath;
+import net.minecraft.client.renderer.FaceInfo;
+import net.minecraft.client.renderer.RenderType;
+import net.minecraft.client.renderer.block.model.BakedQuad;
+import net.minecraft.client.renderer.texture.TextureAtlasSprite;
+import net.minecraft.core.Direction;
+import net.minecraft.world.level.block.state.BlockState;
+import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
+
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+
+/**
+ * 微体素受损方块的客户端网格生成器（全位并行 16-bit 行掩码条带合并 + 线程局部复写缓冲 + 零 {@code FaceBakery} 直写）。
+ * <p>
+ * 包含四项核心职责：
+ * <ul>
+ *     <li>外表面镂空与两级烟熏外晕：以 16-bit 行位图表示每行保留格，通过位并行 8-邻域膨胀在 O(16) 内分离
+ *         距离 1（重熏）、距离 2（轻熏）与原色区域，再按位图行条带合并输出裁剪后的 {@link BakedQuad}；</li>
+ *     <li>孔洞内壁直写烘焙：沿 6 个方向扫描 {@code holes} 与剩余实心交界，直接组装 {@code DefaultVertexFormat.BLOCK}
+ *         的 32-int 顶点数组（免去 {@code FaceBakery} 与临时数组/Lambda 分配），叠加方向光 + 腔体深度 + 焦黑着色；</li>
+ *     <li>红热发光面片提取：将增量 {@code deltaHoles} 的内壁与外表面熔融唇边直接打包为单个紧凑原始
+ *         {@code float[]}（每面片 {@link VoxelHeatOverlayRenderer#FLOATS_PER_QUAD} 个 {@code float}），零面片对象分配；</li>
+ *     <li>带容量上限的 LRU 缓存，避免同 Section 内其他方块变更时反复重建未变动块。</li>
+ * </ul>
+ */
+public final class VoxelDamageMeshBuilder {
+
+    private static final int N = VoxelBitMath.GRID_SIZE;
+    private static final float INV_N = VoxelBitMath.VOXEL_SIZE_F;
+    private static final int MAX_CACHE_SIZE = 2048;
+    private static final float HEAT_NORMAL_OFFSET = 0.003f;
+    private static final int BLOCK_VERTEX_STRIDE = 8;
+    private static final int HEAT_STRIDE = VoxelHeatOverlayRenderer.FLOATS_PER_QUAD;
+    private static final float[] EMPTY_FLOAT_ARRAY = new float[0];
+
+    private static final Direction[] DIRECTIONS = Direction.values();
+    private static final int[] PACKED_FACE_NORMALS = new int[DIRECTIONS.length];
+
+    static {
+        for (Direction dir : DIRECTIONS) {
+            int nx = (byte) (dir.getStepX() * 127) & 0xFF;
+            int ny = (byte) (dir.getStepY() * 127) & 0xFF;
+            int nz = (byte) (dir.getStepZ() * 127) & 0xFF;
+            PACKED_FACE_NORMALS[dir.ordinal()] = nx | (ny << 8) | (nz << 16);
+        }
+    }
+
+    /** 每线程复用的纯原始类型草稿缓冲（不持有任何世界/方块对象引用，零泄漏风险）。 */
+    private static final class MeshScratch {
+        final int[] keepRows = new int[N];
+        final int[] holeRows = new int[N];
+        final int[] dilate1 = new int[N];
+        final int[] dilate2 = new int[N];
+        final int[] cleanRows = new int[N];
+        final int[] rim1Rows = new int[N];
+        final int[] rim2Rows = new int[N];
+        /** 展平的 {@code (N + 1) × N} 平面行位图，索引 {@code (planeIdx << 4) | row}。 */
+        final int[] planeRowMasks = new int[(N + 1) * N];
+        final float[] quadBounds = new float[6];
+        float[] heatBuf = new float[64 * HEAT_STRIDE];
+        int heatLen = 0;
+
+        void ensureHeatCapacity(int additionalFloats) {
+            int needed = heatLen + additionalFloats;
+            if (needed <= heatBuf.length) return;
+            int next = Math.max(needed, heatBuf.length << 1);
+            heatBuf = Arrays.copyOf(heatBuf, next);
+        }
+
+        void pushHeatQuad(
+            float x0, float y0, float z0,
+            float x1, float y1, float z1,
+            float x2, float y2, float z2,
+            float x3, float y3, float z3,
+            float faceWeight
+        ) {
+            ensureHeatCapacity(HEAT_STRIDE);
+            int off = heatLen;
+            float[] buf = heatBuf;
+            buf[off] = x0;
+            buf[off + 1] = y0;
+            buf[off + 2] = z0;
+            buf[off + 3] = x1;
+            buf[off + 4] = y1;
+            buf[off + 5] = z1;
+            buf[off + 6] = x2;
+            buf[off + 7] = y2;
+            buf[off + 8] = z2;
+            buf[off + 9] = x3;
+            buf[off + 10] = y3;
+            buf[off + 11] = z3;
+            buf[off + 12] = faceWeight;
+            heatLen = off + HEAT_STRIDE;
+        }
+    }
+
+    private static final ThreadLocal<MeshScratch> SCRATCH = ThreadLocal.withInitial(MeshScratch::new);
+
+    /** 受损方块客户端烘焙结果缓存键（预计算哈希，仅在区块重烘焙时参与 LRU 查询）。 */
+    public static final class CacheKey {
+        private final BlockState state;
+        private final int damageVersion;
+        private final int revealedFaceBits;
+        private final int sideOrdinal;
+        private final @Nullable RenderType layer;
+        private final int scorchLevel;
+        private final int hash;
+
+        public CacheKey(
+            BlockState state,
+            int damageVersion,
+            int revealedFaceBits,
+            int sideOrdinal,
+            @Nullable RenderType layer,
+            int scorchLevel
+        ) {
+            this.state = state;
+            this.damageVersion = damageVersion;
+            this.revealedFaceBits = revealedFaceBits;
+            this.sideOrdinal = sideOrdinal;
+            this.layer = layer;
+            this.scorchLevel = scorchLevel;
+            int h = Objects.hashCode(state);
+            h = 31 * h + damageVersion;
+            h = 31 * h + revealedFaceBits;
+            h = 31 * h + sideOrdinal;
+            h = 31 * h + Objects.hashCode(layer);
+            h = 31 * h + scorchLevel;
+            this.hash = h;
+        }
+
+        @Override
+        public int hashCode() {
+            return hash;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) return true;
+            if (!(o instanceof CacheKey other)) return false;
+            return hash == other.hash
+                && damageVersion == other.damageVersion
+                && revealedFaceBits == other.revealedFaceBits
+                && sideOrdinal == other.sideOrdinal
+                && scorchLevel == other.scorchLevel
+                && state == other.state
+                && Objects.equals(layer, other.layer);
+        }
+    }
+
+    private static final Map<CacheKey, List<BakedQuad>> QUAD_CACHE = Collections.synchronizedMap(
+        new LinkedHashMap<>(256, 0.75f, true) {
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<CacheKey, List<BakedQuad>> eldest) {
+                return size() > MAX_CACHE_SIZE;
+            }
+        }
+    );
+
+    private VoxelDamageMeshBuilder() {
+    }
+
+    public static @Nullable List<BakedQuad> getCachedQuads(@NotNull CacheKey key) {
+        return QUAD_CACHE.get(key);
+    }
+
+    public static void putCachedQuads(@NotNull CacheKey key, @NotNull List<BakedQuad> quads) {
+        QUAD_CACHE.put(key, quads);
+    }
+
+    public static void clearCache() {
+        QUAD_CACHE.clear();
+    }
+
+    /**
+     * 对单个原始外表面 {@link BakedQuad} 按 {@code holes} 镂空裁剪，并在 {@code scorch > 0.05} 时
+     * 使用位并行 8-邻域膨胀对紧邻孔洞的 1~2 格边缘施加两级烟熏压暗。
+     */
+    public static void cutOuterQuad(
+        @NotNull BakedQuad quad,
+        long @NotNull [] holes,
+        @NotNull List<BakedQuad> out,
+        float scorch
+    ) {
+        int[] src = quad.getVertices();
+        if (src.length < 32 || (src.length & 3) != 0) {
+            out.add(quad);
+            return;
+        }
+        int stride = src.length >>> 2;
+        Direction face = quad.getDirection();
+
+        float x0 = readFloat(src, 0, 0), y0 = readFloat(src, 0, 1), z0 = readFloat(src, 0, 2);
+        float x1 = readFloat(src, stride, 0), y1 = readFloat(src, stride, 1), z1 = readFloat(src, stride, 2);
+        float x2 = readFloat(src, stride * 2, 0), y2 = readFloat(src, stride * 2, 1), z2 = readFloat(src, stride * 2, 2);
+        float x3 = readFloat(src, stride * 3, 0), y3 = readFloat(src, stride * 3, 1), z3 = readFloat(src, stride * 3, 2);
+
+        int cols = quantizeEdgeCells(x1 - x0, y1 - y0, z1 - z0);
+        int rows = quantizeEdgeCells(x3 - x0, y3 - y0, z3 - z0);
+        int fullRowBits = (1 << cols) - 1;
+
+        MeshScratch scratch = SCRATCH.get();
+        int[] keepRows = scratch.keepRows;
+        int keptTotal = 0;
+        float invCols = 1f / cols;
+        float invRows = 1f / rows;
+        float inwardX = face.getStepX() * 1e-4f;
+        float inwardY = face.getStepY() * 1e-4f;
+        float inwardZ = face.getStepZ() * 1e-4f;
+
+        for (int r = 0; r < rows; r++) {
+            float t = (r + 0.5f) * invRows;
+            float omt = 1f - t;
+            int rowMask = 0;
+            for (int c = 0; c < cols; c++) {
+                float s = (c + 0.5f) * invCols;
+                float oms = 1f - s;
+                float px = omt * (oms * x0 + s * x1) + t * (oms * x3 + s * x2) - inwardX;
+                float py = omt * (oms * y0 + s * y1) + t * (oms * y3 + s * y2) - inwardY;
+                float pz = omt * (oms * z0 + s * z1) + t * (oms * z3 + s * z2) - inwardZ;
+                int vx = toVoxelCoord(px);
+                int vy = toVoxelCoord(py);
+                int vz = toVoxelCoord(pz);
+                if (!VoxelBitMath.isBitSet(holes, vx, vy, vz)) {
+                    rowMask |= (1 << c);
+                    keptTotal++;
+                }
+            }
+            keepRows[r] = rowMask;
+        }
+
+        if (keptTotal == 0) return;
+        if (keptTotal == cols * rows) {
+            out.add(quad);
+            return;
+        }
+
+        float effScorch = Math.max(0f, Math.min(1f, scorch));
+        if (effScorch <= 0.05f) {
+            emitSlicedRows(quad, src, stride, cols, rows, keepRows, 1f, 1f, 1f, out);
+            return;
+        }
+
+        // 位并行 8-邻域膨胀求孔洞外缘距离 1（重熏）与距离 2（轻熏）位图（复用线程局部草稿数组）
+        int[] holeRows = scratch.holeRows;
+        for (int r = 0; r < rows; r++) {
+            holeRows[r] = fullRowBits & ~keepRows[r];
+        }
+        int[] dilate1 = scratch.dilate1;
+        int[] dilate2 = scratch.dilate2;
+        dilate8BitRows(holeRows, dilate1, rows, fullRowBits);
+        dilate8BitRows(dilate1, dilate2, rows, fullRowBits);
+
+        int[] cleanRows = scratch.cleanRows;
+        int[] rim1Rows = scratch.rim1Rows;
+        int[] rim2Rows = scratch.rim2Rows;
+        boolean anyRim1 = false;
+        boolean anyRim2 = false;
+
+        for (int r = 0; r < rows; r++) {
+            int keep = keepRows[r];
+            int r1 = keep & dilate1[r];
+            int r2 = keep & dilate2[r] & ~r1;
+            int cl = keep & ~(r1 | r2);
+            cleanRows[r] = cl;
+            rim1Rows[r] = r1;
+            rim2Rows[r] = r2;
+            if (r1 != 0) anyRim1 = true;
+            if (r2 != 0) anyRim2 = true;
+        }
+
+        emitSlicedRows(quad, src, stride, cols, rows, cleanRows, 1f, 1f, 1f, out);
+        if (anyRim2) {
+            emitSlicedRows(
+                quad, src, stride, cols, rows, rim2Rows,
+                1f - 0.28f * effScorch, 1f - 0.33f * effScorch, 1f - 0.36f * effScorch, out
+            );
+        }
+        if (anyRim1) {
+            emitSlicedRows(
+                quad, src, stride, cols, rows, rim1Rows,
+                1f - 0.56f * effScorch, 1f - 0.63f * effScorch, 1f - 0.67f * effScorch, out
+            );
+        }
+    }
+
+    /**
+     * 沿 6 个方向扫描实心与空洞的内部交界面，按 16-bit 行位图条带合并后，直接构建标准
+     * {@code DefaultVertexFormat.BLOCK} 顶点数组输出孔洞内壁 {@link BakedQuad}（不经 {@code FaceBakery}）。
+     */
+    public static void buildInteriorWalls(
+        long @NotNull [] solid,
+        long @NotNull [] holes,
+        @NotNull TextureAtlasSprite sprite,
+        int tintIndex,
+        @NotNull List<BakedQuad> out,
+        float scorch
+    ) {
+        float effScorch = Math.max(0f, Math.min(1f, scorch));
+        float scorchR = 1f - 0.62f * effScorch;
+        float scorchG = 1f - 0.69f * effScorch;
+        float scorchB = 1f - 0.74f * effScorch;
+
+        MeshScratch scratch = SCRATCH.get();
+        int[] planeRowMasks = scratch.planeRowMasks;
+        float[] bounds = scratch.quadBounds;
+
+        for (Direction face : DIRECTIONS) {
+            int nonEmptyPlanes = collectFaceInterfacePlanes(solid, holes, holes, face, planeRowMasks);
+            if (nonEmptyPlanes == 0) continue;
+
+            int packedNormal = PACKED_FACE_NORMALS[face.ordinal()];
+            FaceInfo faceInfo = FaceInfo.fromFacing(face);
+            while (nonEmptyPlanes != 0) {
+                int p = Integer.numberOfTrailingZeros(nonEmptyPlanes);
+                nonEmptyPlanes &= (nonEmptyPlanes - 1);
+                float baseShade = interiorShadeFor(face, p);
+                int abgr = packAbgr(baseShade * scorchR, baseShade * scorchG, baseShade * scorchB);
+                int planeOff = p << 4;
+
+                for (int r = 0; r < N; r++) {
+                    int mask;
+                    while ((mask = planeRowMasks[planeOff + r]) != 0) {
+                        int col = Integer.numberOfTrailingZeros(mask);
+                        int spanCols = Integer.numberOfTrailingZeros(~(mask >>> col));
+                        int runBits = ((1 << spanCols) - 1) << col;
+
+                        int spanRows = 1;
+                        while (r + spanRows < N && (planeRowMasks[planeOff + r + spanRows] & runBits) == runBits) {
+                            spanRows++;
+                        }
+                        for (int dr = 0; dr < spanRows; dr++) {
+                            planeRowMasks[planeOff + r + dr] &= ~runBits;
+                        }
+                        out.add(buildDirectBlockQuad(
+                            face, faceInfo, bounds, p, col, r, spanCols, spanRows, sprite, tintIndex, abgr, packedNormal
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * 从本次新挖增量 {@code deltaHoles} 提取腔体内壁与暴露外表面 1 体素熔融唇边的紧凑红热面片数组。
+     *
+     * @return 紧凑原始 {@code float[]}（每 {@value #HEAT_STRIDE} 个元素为一个面片）；无面片时返回空数组
+     */
+    public static float @NotNull [] extractHeatQuads(
+        long @NotNull [] solid,
+        long @NotNull [] allHoles,
+        long @NotNull [] deltaHoles
+    ) {
+        return extractHeatQuads(solid, allHoles, deltaHoles, 0x3F);
+    }
+
+    /**
+     * 从本次新挖增量 {@code deltaHoles} 提取已合并的红热发光四边形（块局部坐标 {@code [0, 1]}），
+     * 打包为单个紧凑原始 {@code float[]}（每面片 {@link VoxelHeatOverlayRenderer#FLOATS_PER_QUAD} 个浮点，零面片对象分配）。
+     */
+    public static float @NotNull [] extractHeatQuads(
+        long @NotNull [] solid,
+        long @NotNull [] allHoles,
+        long @NotNull [] deltaHoles,
+        int exposedOuterFaceMask
+    ) {
+        MeshScratch scratch = SCRATCH.get();
+        scratch.heatLen = 0;
+        int[] planeRowMasks = scratch.planeRowMasks;
+
+        // 1) 腔体内壁红热面
+        for (Direction face : DIRECTIONS) {
+            int nonEmptyPlanes = collectFaceInterfacePlanes(solid, allHoles, deltaHoles, face, planeRowMasks);
+            if (nonEmptyPlanes == 0) continue;
+
+            Direction.Axis axis = face.getAxis();
+            boolean positive = face.getAxisDirection() == Direction.AxisDirection.POSITIVE;
+            float faceWeight = switch (face) {
+                case UP -> 1.00f;
+                case NORTH, SOUTH -> 0.92f;
+                case EAST, WEST -> 0.86f;
+                case DOWN -> 0.80f;
+            };
+
+            while (nonEmptyPlanes != 0) {
+                int p = Integer.numberOfTrailingZeros(nonEmptyPlanes);
+                nonEmptyPlanes &= (nonEmptyPlanes - 1);
+                float planePos = p * INV_N + (positive ? HEAT_NORMAL_OFFSET : -HEAT_NORMAL_OFFSET);
+                emitHotStrips(axis, planePos, planeRowMasks, p << 4, faceWeight, scratch);
+            }
+        }
+
+        // 2) 暴露外表面的 1 体素熔融孔口唇边（4-邻域位并行）
+        if (exposedOuterFaceMask != 0) {
+            int fullMask = (1 << N) - 1;
+            int[] solidRows = scratch.keepRows;
+            int[] deltaRows = scratch.holeRows;
+            int[] rimRows = scratch.cleanRows;
+
+            for (Direction face : DIRECTIONS) {
+                if ((exposedOuterFaceMask & (1 << face.get3DDataValue())) == 0) continue;
+                Direction.Axis axis = face.getAxis();
+                boolean positive = face.getAxisDirection() == Direction.AxisDirection.POSITIVE;
+                int layer = positive ? N - 1 : 0;
+                boolean anyDelta = false;
+
+                for (int v = 0; v < N; v++) {
+                    int sRow = 0;
+                    int dRow = 0;
+                    for (int u = 0; u < N; u++) {
+                        int idx = outerFaceVoxelIndex(axis, layer, u, v);
+                        if (VoxelBitMath.isBitSet(deltaHoles, idx)) {
+                            dRow |= (1 << u);
+                            anyDelta = true;
+                        } else if (VoxelBitMath.isBitSet(solid, idx) && !VoxelBitMath.isBitSet(allHoles, idx)) {
+                            sRow |= (1 << u);
+                        }
+                    }
+                    solidRows[v] = sRow;
+                    deltaRows[v] = dRow;
+                }
+                if (!anyDelta) continue;
+
+                boolean anyRim = false;
+                for (int v = 0; v < N; v++) {
+                    int dCur = deltaRows[v];
+                    int adj = ((dCur << 1) | (dCur >>> 1)) & fullMask;
+                    if (v > 0) adj |= deltaRows[v - 1];
+                    if (v + 1 < N) adj |= deltaRows[v + 1];
+                    int rim = solidRows[v] & adj;
+                    rimRows[v] = rim;
+                    if (rim != 0) anyRim = true;
+                }
+                if (!anyRim) continue;
+
+                float planePos = positive ? (1f + HEAT_NORMAL_OFFSET) : -HEAT_NORMAL_OFFSET;
+                emitHotStrips(axis, planePos, rimRows, 0, 0.58f, scratch);
+            }
+        }
+
+        return scratch.heatLen == 0 ? EMPTY_FLOAT_ARRAY : Arrays.copyOf(scratch.heatBuf, scratch.heatLen);
+    }
+
+    /** 按内壁朝向与离块边缘的腔体深度计算分层压暗系数，增强孔洞内部立体感。 */
+    public static float interiorShadeFor(@NotNull Direction face, int planeIdx) {
+        float dirShade = switch (face) {
+            case UP -> 0.78f;
+            case NORTH, SOUTH -> 0.66f;
+            case EAST, WEST -> 0.56f;
+            case DOWN -> 0.46f;
+        };
+        int edgeDist = Math.max(0, Math.min(planeIdx, N - planeIdx));
+        float depthFactor = 1.0f - (edgeDist / 8.0f) * 0.12f;
+        return dirShade * depthFactor;
+    }
+
+    // ==================== 16-bit 行位图工具与直写 BakedQuad ====================
+
+    /**
+     * 扫描 {@code scanHoles} 中所有面向 {@code face} 紧贴剩余实心的交界面，写入展平的
+     * {@code planeRowMasks[(planeIdx << 4) | row]} 并返回非空平面位掩码（bit {@code 0..16}）。
+     * 仅对首次命中的平面清零 16 个 int，无命中平面零写入、零堆分配。
+     */
+    private static int collectFaceInterfacePlanes(
+        long[] solid,
+        long[] allHoles,
+        long[] scanHoles,
+        Direction face,
+        int[] planeRowMasks
+    ) {
+        int nonEmptyPlanes = 0;
+        int stepX = face.getStepX();
+        int stepY = face.getStepY();
+        int stepZ = face.getStepZ();
+        Direction.Axis axis = face.getAxis();
+        boolean positive = face.getAxisDirection() == Direction.AxisDirection.POSITIVE;
+
+        for (int w = 0; w < VoxelBitMath.WORD_COUNT; w++) {
+            long bits = scanHoles[w];
+            while (bits != 0L) {
+                int tz = Long.numberOfTrailingZeros(bits);
+                bits &= (bits - 1L);
+                int holeIdx = (w << 6) + tz;
+                int hx = holeIdx & 15;
+                int hy = (holeIdx >>> 4) & 15;
+                int hz = (holeIdx >>> 8) & 15;
+
+                int sx = hx - stepX;
+                int sy = hy - stepY;
+                int sz = hz - stepZ;
+                if (!VoxelBitMath.isInside(sx) || !VoxelBitMath.isInside(sy) || !VoxelBitMath.isInside(sz)) continue;
+                int solidIdx = VoxelBitMath.index(sx, sy, sz);
+                if (!VoxelBitMath.isBitSet(solid, solidIdx) || VoxelBitMath.isBitSet(allHoles, solidIdx)) continue;
+
+                int planeIdx = axis.choose(sx, sy, sz) + (positive ? 1 : 0);
+                int planeBit = 1 << planeIdx;
+                int planeOff = planeIdx << 4;
+                if ((nonEmptyPlanes & planeBit) == 0) {
+                    Arrays.fill(planeRowMasks, planeOff, planeOff + N, 0);
+                    nonEmptyPlanes |= planeBit;
+                }
+                int u = axis == Direction.Axis.X ? sz : sx;
+                int v = axis == Direction.Axis.Y ? sz : sy;
+                planeRowMasks[planeOff + v] |= (1 << u);
+            }
+        }
+        return nonEmptyPlanes;
+    }
+
+    /** 16-bit 行位图 8-邻域单步膨胀（写入复用的 {@code dst} 缓冲）。 */
+    private static void dilate8BitRows(int[] src, int[] dst, int rows, int fullRowBits) {
+        for (int r = 0; r < rows; r++) {
+            int band = src[r];
+            if (r > 0) band |= src[r - 1];
+            if (r + 1 < rows) band |= src[r + 1];
+            dst[r] = (band | (band << 1) | (band >>> 1)) & fullRowBits;
+        }
+    }
+
+    private static void emitSlicedRows(
+        BakedQuad template,
+        int[] src,
+        int stride,
+        int cols,
+        int rows,
+        int[] rowMasks,
+        float rMul,
+        float gMul,
+        float bMul,
+        List<BakedQuad> out
+    ) {
+        float invCols = 1f / cols;
+        float invRows = 1f / rows;
+        boolean applyTint = rMul < 0.999f || gMul < 0.999f || bMul < 0.999f;
+
+        for (int r = 0; r < rows; r++) {
+            int mask;
+            while ((mask = rowMasks[r]) != 0) {
+                int col = Integer.numberOfTrailingZeros(mask);
+                int spanCols = Integer.numberOfTrailingZeros(~(mask >>> col));
+                int runBits = ((1 << spanCols) - 1) << col;
+
+                int spanRows = 1;
+                while (r + spanRows < rows && (rowMasks[r + spanRows] & runBits) == runBits) {
+                    spanRows++;
+                }
+                for (int dr = 0; dr < spanRows; dr++) {
+                    rowMasks[r + dr] &= ~runBits;
+                }
+
+                float s0 = col * invCols;
+                float t0 = r * invRows;
+                float s1 = (col + spanCols) * invCols;
+                float t1 = (r + spanRows) * invRows;
+                out.add(sliceQuad(template, src, stride, s0, t0, s1, t1, applyTint, rMul, gMul, bMul));
+            }
+        }
+    }
+
+    private static BakedQuad sliceQuad(
+        BakedQuad template,
+        int[] src,
+        int stride,
+        float s0, float t0, float s1, float t1,
+        boolean applyTint, float rMul, float gMul, float bMul
+    ) {
+        int[] dst = src.clone();
+        for (int corner = 0; corner < 4; corner++) {
+            float s = (corner == 1 || corner == 2) ? s1 : s0;
+            float t = (corner >= 2) ? t1 : t0;
+            float oms = 1f - s;
+            float omt = 1f - t;
+            float w0 = oms * omt;
+            float w1 = s * omt;
+            float w2 = s * t;
+            float w3 = oms * t;
+
+            int off = corner * stride;
+            dst[off] = Float.floatToRawIntBits(weighted4(src, stride, 0, w0, w1, w2, w3));
+            dst[off + 1] = Float.floatToRawIntBits(weighted4(src, stride, 1, w0, w1, w2, w3));
+            dst[off + 2] = Float.floatToRawIntBits(weighted4(src, stride, 2, w0, w1, w2, w3));
+            if (applyTint) {
+                int abgr = dst[off + 3];
+                int r = clampByte(Math.round((abgr & 0xFF) * rMul));
+                int g = clampByte(Math.round(((abgr >>> 8) & 0xFF) * gMul));
+                int b = clampByte(Math.round(((abgr >>> 16) & 0xFF) * bMul));
+                dst[off + 3] = (abgr & 0xFF000000) | r | (g << 8) | (b << 16);
+            }
+            dst[off + 4] = Float.floatToRawIntBits(weighted4(src, stride, 4, w0, w1, w2, w3));
+            dst[off + 5] = Float.floatToRawIntBits(weighted4(src, stride, 5, w0, w1, w2, w3));
+        }
+        return new BakedQuad(
+            dst, template.getTintIndex(), template.getDirection(), template.getSprite(),
+            template.isShade(), template.hasAmbientOcclusion()
+        );
+    }
+
+    /**
+     * 直接按 {@code DefaultVertexFormat.BLOCK} 与 {@link FaceInfo} 绕序构建内壁 {@link BakedQuad}，
+     * 复用线程局部 {@code bounds} 缓冲，零 {@code FaceBakery} 中间对象分配。
+     */
+    private static BakedQuad buildDirectBlockQuad(
+        Direction face,
+        FaceInfo faceInfo,
+        float[] bounds,
+        int planeIdx,
+        int u, int v, int rw, int rh,
+        TextureAtlasSprite sprite,
+        int tintIndex,
+        int abgr,
+        int packedNormal
+    ) {
+        switch (face.getAxis()) {
+            case X -> {
+                float px = planeIdx * INV_N;
+                bounds[0] = v * INV_N;
+                bounds[1] = (v + rh) * INV_N;
+                bounds[2] = u * INV_N;
+                bounds[3] = (u + rw) * INV_N;
+                bounds[4] = px;
+                bounds[5] = px;
+            }
+            case Y -> {
+                float py = planeIdx * INV_N;
+                bounds[0] = py;
+                bounds[1] = py;
+                bounds[2] = v * INV_N;
+                bounds[3] = (v + rh) * INV_N;
+                bounds[4] = u * INV_N;
+                bounds[5] = (u + rw) * INV_N;
+            }
+            default -> {
+                float pz = planeIdx * INV_N;
+                bounds[0] = v * INV_N;
+                bounds[1] = (v + rh) * INV_N;
+                bounds[2] = pz;
+                bounds[3] = pz;
+                bounds[4] = u * INV_N;
+                bounds[5] = (u + rw) * INV_N;
+            }
+        }
+
+        int[] vertices = new int[4 * BLOCK_VERTEX_STRIDE];
+        for (int i = 0; i < 4; i++) {
+            FaceInfo.VertexInfo vi = faceInfo.getVertexInfo(i);
+            float vx = bounds[vi.xFace];
+            float vy = bounds[vi.yFace];
+            float vz = bounds[vi.zFace];
+
+            float texU;
+            float texV;
+            switch (face) {
+                case UP -> { texU = vx; texV = vz; }
+                case DOWN -> { texU = vx; texV = 1f - vz; }
+                case NORTH -> { texU = 1f - vx; texV = 1f - vy; }
+                case SOUTH -> { texU = vx; texV = 1f - vy; }
+                case WEST -> { texU = vz; texV = 1f - vy; }
+                default -> { texU = 1f - vz; texV = 1f - vy; } // EAST
+            }
+
+            int off = i * BLOCK_VERTEX_STRIDE;
+            vertices[off] = Float.floatToRawIntBits(vx);
+            vertices[off + 1] = Float.floatToRawIntBits(vy);
+            vertices[off + 2] = Float.floatToRawIntBits(vz);
+            vertices[off + 3] = abgr;
+            vertices[off + 4] = Float.floatToRawIntBits(sprite.getU(texU));
+            vertices[off + 5] = Float.floatToRawIntBits(sprite.getV(texV));
+            vertices[off + 6] = 0;
+            vertices[off + 7] = packedNormal;
+        }
+
+        return new BakedQuad(vertices, tintIndex, face, sprite, true, true);
+    }
+
+    private static void emitHotStrips(
+        Direction.Axis axis,
+        float planePos,
+        int[] rowMasks,
+        int baseOffset,
+        float faceWeight,
+        MeshScratch scratch
+    ) {
+        for (int r = 0; r < N; r++) {
+            int mask;
+            while ((mask = rowMasks[baseOffset + r]) != 0) {
+                int col = Integer.numberOfTrailingZeros(mask);
+                int spanCols = Integer.numberOfTrailingZeros(~(mask >>> col));
+                int runBits = ((1 << spanCols) - 1) << col;
+
+                int spanRows = 1;
+                while (r + spanRows < N && (rowMasks[baseOffset + r + spanRows] & runBits) == runBits) {
+                    spanRows++;
+                }
+                for (int dr = 0; dr < spanRows; dr++) {
+                    rowMasks[baseOffset + r + dr] &= ~runBits;
+                }
+
+                float u0 = col * INV_N;
+                float v0 = r * INV_N;
+                float u1 = (col + spanCols) * INV_N;
+                float v1 = (r + spanRows) * INV_N;
+                switch (axis) {
+                    case X -> scratch.pushHeatQuad(
+                        planePos, v0, u0, planePos, v1, u0, planePos, v1, u1, planePos, v0, u1, faceWeight
+                    );
+                    case Y -> scratch.pushHeatQuad(
+                        u0, planePos, v0, u0, planePos, v1, u1, planePos, v1, u1, planePos, v0, faceWeight
+                    );
+                    case Z -> scratch.pushHeatQuad(
+                        u0, v0, planePos, u0, v1, planePos, u1, v1, planePos, u1, v0, planePos, faceWeight
+                    );
+                }
+            }
+        }
+    }
+
+    private static int outerFaceVoxelIndex(Direction.Axis axis, int layer, int u, int v) {
+        return switch (axis) {
+            case X -> VoxelBitMath.index(layer, v, u);
+            case Y -> VoxelBitMath.index(u, layer, v);
+            case Z -> VoxelBitMath.index(u, v, layer);
+        };
+    }
+
+    private static int quantizeEdgeCells(float dx, float dy, float dz) {
+        float span = Math.max(Math.abs(dx), Math.max(Math.abs(dy), Math.abs(dz)));
+        return Math.max(1, Math.min(N, Math.round(span * N)));
+    }
+
+    private static int toVoxelCoord(float coord) {
+        int c = (int) Math.floor(coord * N);
+        return Math.max(0, Math.min(N - 1, c));
+    }
+
+    private static float readFloat(int[] data, int offset, int field) {
+        return Float.intBitsToFloat(data[offset + field]);
+    }
+
+    private static float weighted4(int[] data, int stride, int field, float w0, float w1, float w2, float w3) {
+        return w0 * readFloat(data, 0, field)
+            + w1 * readFloat(data, stride, field)
+            + w2 * readFloat(data, stride * 2, field)
+            + w3 * readFloat(data, stride * 3, field);
+    }
+
+    private static int packAbgr(float rMul, float gMul, float bMul) {
+        int r = clampByte(Math.round(255f * rMul));
+        int g = clampByte(Math.round(255f * gMul));
+        int b = clampByte(Math.round(255f * bMul));
+        return 0xFF000000 | r | (g << 8) | (b << 16);
+    }
+
+    private static int clampByte(int v) {
+        return Math.max(0, Math.min(255, v));
+    }
+}

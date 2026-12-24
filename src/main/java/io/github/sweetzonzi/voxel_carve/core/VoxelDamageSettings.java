@@ -1,0 +1,136 @@
+package io.github.sweetzonzi.voxel_carve.core;
+
+import io.github.sweetzonzi.voxel_carve.config.VoxelCarveClientConfig;
+import io.github.sweetzonzi.voxel_carve.config.VoxelCarveServerConfig;
+import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
+
+/**
+ * 地形微体素破坏的全局策略读取器（纯 JVM 单测自动回退默认值，支持测试期显式覆写）。
+ * <p>
+ * 线程安全契约：所有读取方法均线程安全，返回的 {@link Snapshot} 为不可变值对象；
+ * 测试覆写槽位使用 {@code volatile} 发布，保证跨线程立即可见。
+ */
+public final class VoxelDamageSettings {
+
+    /**
+     * 单次读取冻结的不可变配置快照。
+     *
+     * @param enabled                     微体素破坏功能总开关
+     * @param collapseRemainingRatio      剩余实心微体素比例低于等于该阈值时整块坍塌移除
+     * @param dropItemsOnCollapse         方块坍塌时是否按破坏掉落物品
+     * @param recoveryDelayTicks          末次受击后等待开始自动恢复的延迟刻数（{@code <= 0} 表示禁用自动恢复）
+     * @param recoveryStepTicks           渐进向心恢复的同步节拍间隔刻数（{@code <= 0} 表示一次性清零）
+     * @param maxDamagedBlocksPerChunk    单个区块允许同时追踪的受损方块数量上限
+     * @param clientRebuildIntervalTicks  客户端网格重烘节流间隔刻数
+     * @param halfVoxelCollisionThreshold 2×2×2 半格象限剩余实心比例低于该值时清空对应碰撞象限（{@code <= 0} 表示禁用碰撞变形）
+     */
+    public record Snapshot(
+        boolean enabled,
+        float collapseRemainingRatio,
+        boolean dropItemsOnCollapse,
+        int recoveryDelayTicks,
+        int recoveryStepTicks,
+        int maxDamagedBlocksPerChunk,
+        int clientRebuildIntervalTicks,
+        float halfVoxelCollisionThreshold
+    ) {
+        /** 未加载配置文件（例如纯 JVM 单元测试环境）时的默认策略快照。 */
+        public static final Snapshot DEFAULTS = new Snapshot(true, 0.12f, false, 600, 20, 512, 2, 0.20f);
+    }
+
+    private static volatile @Nullable Snapshot testOverride = null;
+
+    private VoxelDamageSettings() {
+    }
+
+    /**
+     * 设置或清除测试期策略覆写快照；传入 {@code null} 后恢复读取 NeoForge 配置文件或默认值。
+     *
+     * @param override 要生效的测试快照，或 {@code null} 以解除覆写
+     */
+    public static void setTestOverride(@Nullable Snapshot override) {
+        testOverride = override;
+    }
+
+    /**
+     * 读取当前生效的不可变策略快照。
+     * <p>
+     * 优先级：测试期覆写 &gt; 已加载的 NeoForge 服务端/客户端配置 &gt; {@link Snapshot#DEFAULTS}。
+     *
+     * @return 当前全局微体素破坏配置快照
+     */
+    public static @NotNull Snapshot current() {
+        Snapshot ov = testOverride;
+        if (ov != null) return ov;
+        boolean serverLoaded = VoxelCarveServerConfig.SPEC.isLoaded();
+        boolean clientLoaded = VoxelCarveClientConfig.SPEC.isLoaded();
+        if (!serverLoaded && !clientLoaded) return Snapshot.DEFAULTS;
+        return new Snapshot(
+            serverLoaded ? VoxelCarveServerConfig.ENABLED.get() : Snapshot.DEFAULTS.enabled(),
+            serverLoaded ? VoxelCarveServerConfig.COLLAPSE_RATIO.get().floatValue() : Snapshot.DEFAULTS.collapseRemainingRatio(),
+            serverLoaded ? VoxelCarveServerConfig.DROP_ON_COLLAPSE.get() : Snapshot.DEFAULTS.dropItemsOnCollapse(),
+            serverLoaded ? VoxelCarveServerConfig.RECOVERY_TICKS.get() : Snapshot.DEFAULTS.recoveryDelayTicks(),
+            serverLoaded ? VoxelCarveServerConfig.RECOVERY_STEP_TICKS.get() : Snapshot.DEFAULTS.recoveryStepTicks(),
+            serverLoaded ? VoxelCarveServerConfig.MAX_BLOCKS_PER_CHUNK.get() : Snapshot.DEFAULTS.maxDamagedBlocksPerChunk(),
+            clientLoaded ? VoxelCarveClientConfig.CLIENT_REBUILD_INTERVAL.get() : Snapshot.DEFAULTS.clientRebuildIntervalTicks(),
+            serverLoaded ? VoxelCarveServerConfig.HALF_COLLISION_THRESHOLD.get().floatValue() : Snapshot.DEFAULTS.halfVoxelCollisionThreshold()
+        );
+    }
+
+    /**
+     * 返回微体素破坏总开关状态。
+     *
+     * @return 启用时返回 {@code true}
+     */
+    public static boolean isEnabled() { return current().enabled(); }
+
+    /**
+     * 返回方块整块坍塌的剩余实心比例阈值。
+     *
+     * @return 剩余实心比例阈值
+     */
+    public static float collapseRemainingRatio() { return current().collapseRemainingRatio(); }
+
+    /**
+     * 返回方块因微体素挖空而坍塌时是否掉落物品。
+     *
+     * @return 若掉落物品则返回 {@code true}
+     */
+    public static boolean dropItemsOnCollapse() { return current().dropItemsOnCollapse(); }
+
+    /**
+     * 返回末次受击后触发自动恢复的延迟刻数。
+     *
+     * @return 恢复延迟刻数（{@code <= 0} 表示禁用自动恢复）
+     */
+    public static int recoveryDelayTicks() { return current().recoveryDelayTicks(); }
+
+    /**
+     * 返回渐进向心恢复的同步节拍间隔刻数。
+     *
+     * @return 每步恢复间隔刻数（{@code <= 0} 表示一次性清零）
+     */
+    public static int recoveryStepTicks() { return current().recoveryStepTicks(); }
+
+    /**
+     * 返回单区块允许追踪的最大受损方块数量。
+     *
+     * @return 单区块受损方块上限
+     */
+    public static int maxDamagedBlocksPerChunk() { return current().maxDamagedBlocksPerChunk(); }
+
+    /**
+     * 返回客户端受损区块网格重烘节流间隔刻数。
+     *
+     * @return 客户端重烘间隔刻数
+     */
+    public static int clientRebuildIntervalTicks() { return current().clientRebuildIntervalTicks(); }
+
+    /**
+     * 返回 2×2×2 半格碰撞象限的清空比例阈值。
+     *
+     * @return 象限清空阈值（{@code <= 0} 表示禁用半格碰撞变形）
+     */
+    public static float halfVoxelCollisionThreshold() { return current().halfVoxelCollisionThreshold(); }
+}

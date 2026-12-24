@@ -1,0 +1,281 @@
+package io.github.sweetzonzi.voxel_carve.gametest;
+
+import io.github.sweetzonzi.voxel_carve.VoxelCarve;
+import io.github.sweetzonzi.voxel_carve.api.TerrainVoxelDamage;
+import io.github.sweetzonzi.voxel_carve.api.VoxelCarveProfile;
+import io.github.sweetzonzi.voxel_carve.api.VoxelCarveResult;
+import io.github.sweetzonzi.voxel_carve.api.VoxelMath;
+import io.github.sweetzonzi.voxel_carve.api.async.VoxelCarveCollector;
+import io.github.sweetzonzi.voxel_carve.api.async.VoxelCarveOpMeta;
+import io.github.sweetzonzi.voxel_carve.api.async.VoxelDamageListener;
+import io.github.sweetzonzi.voxel_carve.core.VoxelDamageSettings;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
+import net.minecraft.core.SectionPos;
+import net.minecraft.gametest.framework.GameTest;
+import net.minecraft.gametest.framework.GameTestHelper;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.animal.Pig;
+import net.minecraft.world.entity.projectile.Arrow;
+import net.minecraft.world.level.ClipContext;
+import net.minecraft.world.level.EmptyBlockGetter;
+import net.minecraft.world.level.LightLayer;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.HitResult;
+import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.phys.shapes.CollisionContext;
+import net.minecraft.world.phys.shapes.VoxelShape;
+import net.neoforged.neoforge.gametest.GameTestHolder;
+import net.neoforged.neoforge.gametest.PrefixGameTestTemplate;
+
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/**
+ * VoxelCarve 1.21.1 NeoForge 真服务端 GameTest：
+ * 1. 2×2×2 半格降采样碰撞、防窒息、防第一人称黑屏与光照传播；
+ * 2. 原版射线、直调 clipWithInteractionOverride 与慢速箭矢穿孔；
+ * 3. 跨线程 VoxelCarveCollector（粗粒度原语 + 预计算掩码）与 VoxelDamageListener 脏区订阅闭环。
+ */
+@GameTestHolder(VoxelCarve.MOD_ID)
+@PrefixGameTestTemplate(false)
+public final class VoxelCarveGameTest {
+
+    private static final String TEMPLATE = "empty_platform";
+    private static final String BATCH = "voxelCarve";
+
+    @GameTest(template = TEMPLATE, batch = BATCH, timeoutTicks = 120)
+    public static void carvedHalfBlockUpdatesCollisionSuffocationAndLight(GameTestHelper helper) {
+        ServerLevel level = helper.getLevel();
+        clearArea(helper);
+
+        BlockPos targetPos = helper.absolutePos(new BlockPos(2, 1, 2));
+        helper.setBlock(2, 0, 2, Blocks.STONE_BRICKS);
+        helper.setBlock(2, 1, 2, Blocks.STONE);
+
+        Vec3 topCenter = new Vec3(targetPos.getX() + 0.5, targetPos.getY() + 1.05, targetPos.getZ() + 0.5);
+        VoxelCarveResult res = TerrainVoxelDamage.carveSphereInBlock(
+            level, targetPos, topCenter, 0.85f, VoxelCarveProfile.CLEAN
+        );
+        helper.assertTrue(res.newlyCarvedVoxels() > 1500 && res.collapsedBlocks() == 0,
+            "应削掉上半层且不触发整块崩塌: " + res);
+
+        BlockState state = level.getBlockState(targetPos);
+        VoxelShape dynamicCol = state.getCollisionShape(level, targetPos, CollisionContext.empty());
+        helper.assertTrue(!dynamicCol.isEmpty() && Math.abs(dynamicCol.max(Direction.Axis.Y) - 0.5) < 1e-4,
+            "削掉上半层后 getCollisionShape 应降采样为 0.5 高，实际 maxY=" + dynamicCol.max(Direction.Axis.Y));
+
+        VoxelShape staticCol = state.getCollisionShape(EmptyBlockGetter.INSTANCE, targetPos, CollisionContext.empty());
+        helper.assertTrue(Math.abs(staticCol.max(Direction.Axis.Y) - 1.0) < 1e-4, "EmptyBlockGetter 不得被污染");
+
+        VoxelShape outline = state.getShape(level, targetPos, CollisionContext.empty());
+        helper.assertTrue(Math.abs(outline.max(Direction.Axis.Y) - 1.0) < 1e-4, "OUTLINE 选框应维持 1.0 高");
+
+        helper.assertTrue(!state.isSuffocating(level, targetPos), "削掉上半层后不得窒息");
+        helper.assertTrue(!state.isViewBlocking(level, targetPos), "削掉上半层后不得触发暗色视野遮罩");
+        helper.assertTrue(state.getLightBlock(level, targetPos) == 0, "削掉上半层后 getLightBlock 应为 0");
+        helper.assertTrue(state.isSuffocating(EmptyBlockGetter.INSTANCE, targetPos), "静态 isSuffocating 不得被污染");
+        helper.assertTrue(state.getLightBlock(EmptyBlockGetter.INSTANCE, targetPos) == 15, "静态 getLightBlock 不得被污染");
+
+        helper.succeedWhen(() -> {
+            int skyLight = level.getBrightness(LightLayer.SKY, targetPos);
+            helper.assertTrue(skyLight >= 12, "目标格内天光应重算并透入，实际 skyLight=" + skyLight);
+        });
+    }
+
+    @GameTest(template = TEMPLATE, batch = BATCH, timeoutTicks = 120)
+    public static void carvedHoleAllowsVanillaDirectClipAndArrowPassthrough(GameTestHelper helper) {
+        ServerLevel level = helper.getLevel();
+        clearArea(helper);
+
+        BlockPos frontPos = helper.absolutePos(new BlockPos(2, 2, 2));
+        BlockPos backPos = helper.absolutePos(new BlockPos(2, 2, 4));
+        helper.setBlock(2, 2, 2, Blocks.STONE);
+        helper.setBlock(2, 2, 4, Blocks.STONE);
+
+        Vec3 holeStart = new Vec3(frontPos.getX() + 0.5, frontPos.getY() + 0.5, frontPos.getZ() - 0.1);
+        Vec3 holeEnd = new Vec3(frontPos.getX() + 0.5, frontPos.getY() + 0.5, frontPos.getZ() + 1.1);
+        VoxelCarveResult carved = TerrainVoxelDamage.carveTunnel(
+            level, holeStart, holeEnd, 0.22f, VoxelCarveProfile.CLEAN
+        );
+        helper.assertTrue(carved.newlyCarvedVoxels() > 0 && carved.collapsedBlocks() == 0,
+            "前墙应打出未崩塌通孔: " + carved);
+
+        Vec3 rayStart = new Vec3(frontPos.getX() + 0.5, frontPos.getY() + 0.5, frontPos.getZ() - 1.0);
+        Vec3 rayEnd = new Vec3(frontPos.getX() + 0.5, frontPos.getY() + 0.5, backPos.getZ() + 0.8);
+
+        BlockHitResult colliderHit = level.clip(new ClipContext(
+            rayStart, rayEnd, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, CollisionContext.empty()
+        ));
+        helper.assertTrue(colliderHit.getType() == HitResult.Type.BLOCK && colliderHit.getBlockPos().equals(backPos),
+            "COLLIDER 射线应穿过通孔命中后墙");
+
+        BlockState frontState = level.getBlockState(frontPos);
+        ClipContext directCtx = new ClipContext(rayStart, rayEnd, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, CollisionContext.empty());
+        VoxelShape directShape = directCtx.getBlockShape(frontState, level, frontPos);
+        BlockHitResult directHoleHit = level.clipWithInteractionOverride(rayStart, rayEnd, frontPos, directShape, frontState);
+        helper.assertTrue(directHoleHit == null, "直调 clipWithInteractionOverride 穿孔应返回 null");
+
+        Arrow arrow = new Arrow(EntityType.ARROW, level);
+        arrow.setNoGravity(true);
+        arrow.setPos(frontPos.getX() + 0.5, frontPos.getY() + 0.5, frontPos.getZ() - 0.8);
+        arrow.setDeltaMovement(0.0, 0.0, 0.45);
+        level.addFreshEntity(arrow);
+
+        helper.succeedWhen(() -> helper.assertTrue(arrow.getZ() > frontPos.getZ() + 1.05,
+            "慢速箭矢应穿过前墙通孔，当前 z=" + arrow.getZ()));
+    }
+
+    @GameTest(template = TEMPLATE, batch = BATCH, timeoutTicks = 120)
+    public static void asyncCollectorDrainsCrossThreadCarvesAndNotifiesListener(GameTestHelper helper) {
+        ServerLevel level = helper.getLevel();
+        clearArea(helper);
+
+        BlockPos p1 = helper.absolutePos(new BlockPos(1, 2, 2));
+        BlockPos p2 = helper.absolutePos(new BlockPos(3, 2, 2));
+        helper.setBlock(1, 2, 2, Blocks.STONE);
+        helper.setBlock(3, 2, 2, Blocks.STONE);
+        BlockState stone = Blocks.STONE.defaultBlockState();
+
+        SectionPos targetSec = SectionPos.of(p1);
+        AtomicBoolean damageNotified = new AtomicBoolean(false);
+        VoxelDamageListener listener = new VoxelDamageListener() {
+            @Override
+            public void onServerSectionDamageChanged(ServerLevel lvl, SectionPos sectionPos) {
+                if (lvl == level && sectionPos.equals(targetSec)) {
+                    damageNotified.set(true);
+                }
+            }
+        };
+        VoxelCarveCollector.registerListener(listener);
+
+        // 从独立工作线程同时投递：1) 粗粒度原语请求；2) 预计算 deltaMask 请求
+        CompletableFuture<Void> worker = CompletableFuture.runAsync(() -> {
+            VoxelCarveProfile blast = VoxelCarveProfile.blast(0.35f, 77);
+            VoxelCarveCollector.enqueueSphere(
+                level,
+                new Vec3(p1.getX() + 0.5, p1.getY() + 0.5, p1.getZ() + 0.5),
+                0.28f,
+                blast
+            );
+            long[] delta = VoxelMath.computeSphereDelta(
+                p2,
+                VoxelMath.getOriginalSolidMask(stone),
+                null, null,
+                new Vec3(p2.getX() + 0.5, p2.getY() + 0.5, p2.getZ() + 0.5),
+                0.28f,
+                VoxelCarveProfile.CLEAN
+            );
+            if (delta != null) {
+                VoxelCarveCollector.enqueueBlockDelta(
+                    level, p2, stone, delta, 6,
+                    new VoxelCarveOpMeta.Sphere(
+                        p2.getX() + 0.5, p2.getY() + 0.5, p2.getZ() + 0.5,
+                        VoxelMath.quantizeRadius(0.28f), 0f, 0,
+                        VoxelCarveProfile.CLEAN.withScorch(0.4f).packStyleByte()
+                    )
+                );
+            }
+        });
+
+        helper.succeedWhen(() -> {
+            helper.assertTrue(worker.isDone(), "等待工作线程投递完成");
+            worker.join();
+            boolean d1 = TerrainVoxelDamage.hasDamage(level, p1);
+            boolean d2 = TerrainVoxelDamage.hasDamage(level, p2);
+            helper.assertTrue(d1 && d2, "主线程应自动排空两种跨线程雕刻请求: d1=" + d1 + ", d2=" + d2);
+            helper.assertTrue(damageNotified.get(), "VoxelDamageListener 应收到脏 Section 通知");
+            var sectionMasks = VoxelCarveCollector.copySectionHoleMasks(level, targetSec);
+            helper.assertTrue(sectionMasks != null && !sectionMasks.isEmpty(), "应能拷贝该 Section 权威空洞掩码");
+            VoxelCarveCollector.unregisterListener(listener);
+        });
+    }
+
+    @GameTest(template = TEMPLATE, batch = BATCH, timeoutTicks = 120)
+    public static void progressiveRecoveryGrowsOnWorldClockAndDefersWhenEntityBlocksCollision(GameTestHelper helper) {
+        ServerLevel level = helper.getLevel();
+        clearArea(helper);
+
+        BlockPos freePos = helper.absolutePos(new BlockPos(1, 1, 2));
+        BlockPos blockedPos = helper.absolutePos(new BlockPos(3, 1, 2));
+        helper.setBlock(1, 0, 2, Blocks.STONE_BRICKS);
+        helper.setBlock(3, 0, 2, Blocks.STONE_BRICKS);
+        helper.setBlock(1, 1, 2, Blocks.STONE);
+        helper.setBlock(3, 1, 2, Blocks.STONE);
+
+        // 加速恢复节拍（静置 2 tick，每 2 tick 沿世界时钟生长 1 层）
+        VoxelDamageSettings.setTestOverride(new VoxelDamageSettings.Snapshot(
+            true, 0.12f, false, 2, 2, 512, 2, 0.20f
+        ));
+
+        try {
+            // freePos 挖一个细孔（应几步内平滑渐进闭合）
+            TerrainVoxelDamage.carveTunnel(
+                level,
+                new Vec3(freePos.getX() + 0.5, freePos.getY() + 0.5, freePos.getZ() - 0.1),
+                new Vec3(freePos.getX() + 0.5, freePos.getY() + 0.5, freePos.getZ() + 1.1),
+                0.15f,
+                VoxelCarveProfile.blast(0.2f, 9)
+            );
+            float initialFreeRatio = TerrainVoxelDamage.getRemainingSolidRatio(level, freePos);
+            helper.assertTrue(initialFreeRatio < 0.98f, "freePos 应先存在微体素弹孔");
+
+            // blockedPos 削掉上半层触发半格碰撞，并在格内放一只静止猪占用碰撞体积
+            TerrainVoxelDamage.carveSphereInBlock(
+                level,
+                blockedPos,
+                new Vec3(blockedPos.getX() + 0.5, blockedPos.getY() + 1.05, blockedPos.getZ() + 0.5),
+                0.85f,
+                VoxelCarveProfile.CLEAN
+            );
+            Pig pig = new Pig(EntityType.PIG, level);
+            pig.setNoAi(true);
+            pig.setPos(blockedPos.getX() + 0.5, blockedPos.getY() + 0.55, blockedPos.getZ() + 0.5);
+            level.addFreshEntity(pig);
+
+            boolean[] sawPartialGrowth = {false};
+            boolean[] releasedPig = {false};
+
+            helper.succeedWhen(() -> {
+                float freeRatio = TerrainVoxelDamage.getRemainingSolidRatio(level, freePos);
+                if (freeRatio > initialFreeRatio + 0.01f && freeRatio < 1.0f) {
+                    sawPartialGrowth[0] = true;
+                }
+
+                // 在猪被移除前，blockedPos 的碰撞不得升级回满块（防卡死护栏生效）
+                if (!releasedPig[0]) {
+                    BlockState bs = level.getBlockState(blockedPos);
+                    double maxY = bs.getCollisionShape(level, blockedPos, CollisionContext.empty()).max(Direction.Axis.Y);
+                    helper.assertTrue(maxY <= 0.5001, "实体占位期间不得将半格碰撞升级回满块，实际 maxY=" + maxY);
+                    if (!TerrainVoxelDamage.hasDamage(level, freePos)) {
+                        pig.discard();
+                        releasedPig[0] = true;
+                    }
+                    helper.assertTrue(false, "等待 freePos 愈合并移除占位实体");
+                }
+
+                // 猪移走后，blockedPos 也应继续渐进生长直至完全愈合
+                helper.assertTrue(!TerrainVoxelDamage.hasDamage(level, freePos), "freePos 应已完全愈合");
+                helper.assertTrue(!TerrainVoxelDamage.hasDamage(level, blockedPos), "实体离开后 blockedPos 应完全愈合");
+                helper.assertTrue(sawPartialGrowth[0], "freePos 应经历中间渐进生长态而非瞬间清零");
+                VoxelDamageSettings.setTestOverride(null);
+            });
+        } catch (Throwable t) {
+            VoxelDamageSettings.setTestOverride(null);
+            throw t;
+        }
+    }
+
+    private static void clearArea(GameTestHelper helper) {
+        for (int dx = 0; dx <= 4; dx++) {
+            for (int dy = 1; dy <= 3; dy++) {
+                for (int dz = 0; dz <= 4; dz++) {
+                    helper.setBlock(dx, dy, dz, Blocks.AIR);
+                }
+            }
+        }
+    }
+}
