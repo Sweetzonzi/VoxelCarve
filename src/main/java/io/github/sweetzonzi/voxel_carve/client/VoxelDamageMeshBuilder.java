@@ -39,6 +39,11 @@ public final class VoxelDamageMeshBuilder {
     private static final float HEAT_NORMAL_OFFSET = 0.003f;
     private static final int BLOCK_VERTEX_STRIDE = 8;
     private static final int HEAT_STRIDE = VoxelHeatOverlayRenderer.FLOATS_PER_QUAD;
+    private static final int SCORCH_FEATHER_VOXELS = 6;
+    private static final float SCORCH_FEATHER_SPAN = SCORCH_FEATHER_VOXELS * INV_N;
+    private static final float INTERIOR_SCORCH_R = 0.40f;
+    private static final float INTERIOR_SCORCH_G = 0.45f;
+    private static final float INTERIOR_SCORCH_B = 0.50f;
     private static final float[] EMPTY_FLOAT_ARRAY = new float[0];
 
     private static final Direction[] DIRECTIONS = Direction.values();
@@ -112,6 +117,7 @@ public final class VoxelDamageMeshBuilder {
         private final int sideOrdinal;
         private final @Nullable RenderType layer;
         private final int scorchLevel;
+        private final int cleanNeighborMask;
         private final int hash;
 
         public CacheKey(
@@ -122,18 +128,32 @@ public final class VoxelDamageMeshBuilder {
             @Nullable RenderType layer,
             int scorchLevel
         ) {
+            this(state, damageVersion, revealedFaceBits, sideOrdinal, layer, scorchLevel, 0);
+        }
+
+        public CacheKey(
+            BlockState state,
+            int damageVersion,
+            int revealedFaceBits,
+            int sideOrdinal,
+            @Nullable RenderType layer,
+            int scorchLevel,
+            int cleanNeighborMask
+        ) {
             this.state = state;
             this.damageVersion = damageVersion;
             this.revealedFaceBits = revealedFaceBits;
             this.sideOrdinal = sideOrdinal;
             this.layer = layer;
             this.scorchLevel = scorchLevel;
+            this.cleanNeighborMask = cleanNeighborMask;
             int h = Objects.hashCode(state);
             h = 31 * h + damageVersion;
             h = 31 * h + revealedFaceBits;
             h = 31 * h + sideOrdinal;
             h = 31 * h + Objects.hashCode(layer);
             h = 31 * h + scorchLevel;
+            h = 31 * h + cleanNeighborMask;
             this.hash = h;
         }
 
@@ -151,6 +171,7 @@ public final class VoxelDamageMeshBuilder {
                 && revealedFaceBits == other.revealedFaceBits
                 && sideOrdinal == other.sideOrdinal
                 && scorchLevel == other.scorchLevel
+                && cleanNeighborMask == other.cleanNeighborMask
                 && state == other.state
                 && Objects.equals(layer, other.layer);
         }
@@ -281,13 +302,13 @@ public final class VoxelDamageMeshBuilder {
         if (anyRim2) {
             emitSlicedRows(
                 quad, src, stride, cols, rows, rim2Rows,
-                1f - 0.28f * effScorch, 1f - 0.33f * effScorch, 1f - 0.36f * effScorch, out
+                1f - 0.18f * effScorch, 1f - 0.21f * effScorch, 1f - 0.24f * effScorch, out
             );
         }
         if (anyRim1) {
             emitSlicedRows(
                 quad, src, stride, cols, rows, rim1Rows,
-                1f - 0.56f * effScorch, 1f - 0.63f * effScorch, 1f - 0.67f * effScorch, out
+                1f - 0.38f * effScorch, 1f - 0.43f * effScorch, 1f - 0.47f * effScorch, out
             );
         }
     }
@@ -304,10 +325,34 @@ public final class VoxelDamageMeshBuilder {
         @NotNull List<BakedQuad> out,
         float scorch
     ) {
+        buildInteriorWalls(solid, holes, sprite, tintIndex, out, scorch, 0);
+    }
+
+    /**
+     * 沿 6 个方向扫描实心与空洞的内部交界面，输出孔洞内壁 {@link BakedQuad}，并在
+     * {@code cleanNeighborMask} 标记的未受损实心邻块切向边界处通过顶点色做连续线性羽化，消除方块硬黑边。
+     *
+     * @param solid             方块原始实心位图
+     * @param holes             微体素空洞位图
+     * @param sprite            内壁采样贴图
+     * @param tintIndex         着色索引
+     * @param out               输出面片列表
+     * @param scorch            焦黑强度（{@code [0, 1]}）
+     * @param cleanNeighborMask 6-bit 未受损实心邻块掩码（bit {@code dir.get3DDataValue()}）
+     */
+    public static void buildInteriorWalls(
+        long @NotNull [] solid,
+        long @NotNull [] holes,
+        @NotNull TextureAtlasSprite sprite,
+        int tintIndex,
+        @NotNull List<BakedQuad> out,
+        float scorch,
+        int cleanNeighborMask
+    ) {
         float effScorch = Math.max(0f, Math.min(1f, scorch));
-        float scorchR = 1f - 0.62f * effScorch;
-        float scorchG = 1f - 0.69f * effScorch;
-        float scorchB = 1f - 0.74f * effScorch;
+        float scorchR = 1f - INTERIOR_SCORCH_R * effScorch;
+        float scorchG = 1f - INTERIOR_SCORCH_G * effScorch;
+        float scorchB = 1f - INTERIOR_SCORCH_B * effScorch;
 
         MeshScratch scratch = SCRATCH.get();
         int[] planeRowMasks = scratch.planeRowMasks;
@@ -317,31 +362,46 @@ public final class VoxelDamageMeshBuilder {
             int nonEmptyPlanes = collectFaceInterfacePlanes(solid, holes, holes, face, planeRowMasks);
             if (nonEmptyPlanes == 0) continue;
 
+            int tangentClean = effScorch > 0.02f ? tangentCleanBits(face, cleanNeighborMask) : 0;
+            boolean cleanUNeg = (tangentClean & 1) != 0;
+            boolean cleanUPos = (tangentClean & 2) != 0;
+            boolean cleanVNeg = (tangentClean & 4) != 0;
+            boolean cleanVPos = (tangentClean & 8) != 0;
+
             int packedNormal = PACKED_FACE_NORMALS[face.ordinal()];
             FaceInfo faceInfo = FaceInfo.fromFacing(face);
             while (nonEmptyPlanes != 0) {
                 int p = Integer.numberOfTrailingZeros(nonEmptyPlanes);
                 nonEmptyPlanes &= (nonEmptyPlanes - 1);
                 float baseShade = interiorShadeFor(face, p);
-                int abgr = packAbgr(baseShade * scorchR, baseShade * scorchG, baseShade * scorchB);
+                int flatAbgr = packAbgr(baseShade * scorchR, baseShade * scorchG, baseShade * scorchB);
                 int planeOff = p << 4;
 
                 for (int r = 0; r < N; r++) {
+                    int rowLimit = featherZoneLimit(r, cleanVNeg, cleanVPos);
                     int mask;
                     while ((mask = planeRowMasks[planeOff + r]) != 0) {
                         int col = Integer.numberOfTrailingZeros(mask);
                         int spanCols = Integer.numberOfTrailingZeros(~(mask >>> col));
+                        if (cleanUNeg || cleanUPos) {
+                            int colLimit = featherZoneLimit(col, cleanUNeg, cleanUPos);
+                            if (col + spanCols > colLimit) {
+                                spanCols = colLimit - col;
+                            }
+                        }
                         int runBits = ((1 << spanCols) - 1) << col;
 
                         int spanRows = 1;
-                        while (r + spanRows < N && (planeRowMasks[planeOff + r + spanRows] & runBits) == runBits) {
+                        while (r + spanRows < rowLimit
+                            && (planeRowMasks[planeOff + r + spanRows] & runBits) == runBits) {
                             spanRows++;
                         }
                         for (int dr = 0; dr < spanRows; dr++) {
                             planeRowMasks[planeOff + r + dr] &= ~runBits;
                         }
                         out.add(buildDirectBlockQuad(
-                            face, faceInfo, bounds, p, col, r, spanCols, spanRows, sprite, tintIndex, abgr, packedNormal
+                            face, faceInfo, bounds, p, col, r, spanCols, spanRows, sprite, tintIndex,
+                            flatAbgr, baseShade, effScorch, tangentClean, packedNormal
                         ));
                     }
                 }
@@ -449,16 +509,16 @@ public final class VoxelDamageMeshBuilder {
         return scratch.heatLen == 0 ? EMPTY_FLOAT_ARRAY : Arrays.copyOf(scratch.heatBuf, scratch.heatLen);
     }
 
-    /** 按内壁朝向与离块边缘的腔体深度计算分层压暗系数，增强孔洞内部立体感。 */
+    /** 按内壁朝向与离块边缘的腔体深度计算轻度压暗系数（主方向光由原版 {@code shade=true} 提供，避免双重压暗）。 */
     public static float interiorShadeFor(@NotNull Direction face, int planeIdx) {
         float dirShade = switch (face) {
-            case UP -> 0.78f;
-            case NORTH, SOUTH -> 0.66f;
-            case EAST, WEST -> 0.56f;
-            case DOWN -> 0.46f;
+            case UP -> 0.98f;
+            case NORTH, SOUTH -> 0.94f;
+            case EAST, WEST -> 0.90f;
+            case DOWN -> 0.86f;
         };
         int edgeDist = Math.max(0, Math.min(planeIdx, N - planeIdx));
-        float depthFactor = 1.0f - (edgeDist / 8.0f) * 0.12f;
+        float depthFactor = 1.0f - (edgeDist / 8.0f) * 0.08f;
         return dirShade * depthFactor;
     }
 
@@ -615,10 +675,14 @@ public final class VoxelDamageMeshBuilder {
         int u, int v, int rw, int rh,
         TextureAtlasSprite sprite,
         int tintIndex,
-        int abgr,
+        int flatAbgr,
+        float baseShade,
+        float effScorch,
+        int tangentClean,
         int packedNormal
     ) {
-        switch (face.getAxis()) {
+        Direction.Axis axis = face.getAxis();
+        switch (axis) {
             case X -> {
                 float px = planeIdx * INV_N;
                 bounds[0] = v * INV_N;
@@ -648,12 +712,43 @@ public final class VoxelDamageMeshBuilder {
             }
         }
 
+        boolean cleanUNeg = (tangentClean & 1) != 0;
+        boolean cleanUPos = (tangentClean & 2) != 0;
+        boolean cleanVNeg = (tangentClean & 4) != 0;
+        boolean cleanVPos = (tangentClean & 8) != 0;
+
         int[] vertices = new int[4 * BLOCK_VERTEX_STRIDE];
         for (int i = 0; i < 4; i++) {
             FaceInfo.VertexInfo vi = faceInfo.getVertexInfo(i);
             float vx = bounds[vi.xFace];
             float vy = bounds[vi.yFace];
             float vz = bounds[vi.zFace];
+
+            int vertexAbgr = flatAbgr;
+            if (tangentClean != 0) {
+                float uCoord = axis == Direction.Axis.X ? vz : vx;
+                float vCoord = axis == Direction.Axis.Y ? vz : vy;
+                float fu = 1f;
+                if (cleanUNeg && uCoord < SCORCH_FEATHER_SPAN) {
+                    fu = Math.min(fu, smoothstep01(uCoord / SCORCH_FEATHER_SPAN));
+                }
+                if (cleanUPos && uCoord > 1f - SCORCH_FEATHER_SPAN) {
+                    fu = Math.min(fu, smoothstep01((1f - uCoord) / SCORCH_FEATHER_SPAN));
+                }
+                float fv = 1f;
+                if (cleanVNeg && vCoord < SCORCH_FEATHER_SPAN) {
+                    fv = Math.min(fv, smoothstep01(vCoord / SCORCH_FEATHER_SPAN));
+                }
+                if (cleanVPos && vCoord > 1f - SCORCH_FEATHER_SPAN) {
+                    fv = Math.min(fv, smoothstep01((1f - vCoord) / SCORCH_FEATHER_SPAN));
+                }
+                float vScorch = effScorch * fu * fv;
+                vertexAbgr = packAbgr(
+                    baseShade * (1f - INTERIOR_SCORCH_R * vScorch),
+                    baseShade * (1f - INTERIOR_SCORCH_G * vScorch),
+                    baseShade * (1f - INTERIOR_SCORCH_B * vScorch)
+                );
+            }
 
             float texU;
             float texV;
@@ -670,7 +765,7 @@ public final class VoxelDamageMeshBuilder {
             vertices[off] = Float.floatToRawIntBits(vx);
             vertices[off + 1] = Float.floatToRawIntBits(vy);
             vertices[off + 2] = Float.floatToRawIntBits(vz);
-            vertices[off + 3] = abgr;
+            vertices[off + 3] = vertexAbgr;
             vertices[off + 4] = Float.floatToRawIntBits(sprite.getU(texU));
             vertices[off + 5] = Float.floatToRawIntBits(sprite.getV(texV));
             vertices[off + 6] = 0;
@@ -678,6 +773,48 @@ public final class VoxelDamageMeshBuilder {
         }
 
         return new BakedQuad(vertices, tintIndex, face, sprite, true, true);
+    }
+
+    private static int tangentCleanBits(Direction face, int cleanNeighborMask) {
+        if (cleanNeighborMask == 0) return 0;
+        Direction uNeg, uPos, vNeg, vPos;
+        switch (face.getAxis()) {
+            case X -> {
+                uNeg = Direction.NORTH; uPos = Direction.SOUTH;
+                vNeg = Direction.DOWN; vPos = Direction.UP;
+            }
+            case Y -> {
+                uNeg = Direction.WEST; uPos = Direction.EAST;
+                vNeg = Direction.NORTH; vPos = Direction.SOUTH;
+            }
+            default -> {
+                uNeg = Direction.WEST; uPos = Direction.EAST;
+                vNeg = Direction.DOWN; vPos = Direction.UP;
+            }
+        }
+        int bits = 0;
+        if ((cleanNeighborMask & (1 << uNeg.get3DDataValue())) != 0) bits |= 1;
+        if ((cleanNeighborMask & (1 << uPos.get3DDataValue())) != 0) bits |= 2;
+        if ((cleanNeighborMask & (1 << vNeg.get3DDataValue())) != 0) bits |= 4;
+        if ((cleanNeighborMask & (1 << vPos.get3DDataValue())) != 0) bits |= 8;
+        return bits;
+    }
+
+    private static int featherZoneLimit(int startCell, boolean cleanNeg, boolean cleanPos) {
+        int limit = N;
+        if (cleanNeg && startCell < SCORCH_FEATHER_VOXELS) {
+            limit = Math.min(limit, SCORCH_FEATHER_VOXELS);
+        }
+        int posBoundary = N - SCORCH_FEATHER_VOXELS;
+        if (cleanPos && startCell < posBoundary) {
+            limit = Math.min(limit, posBoundary);
+        }
+        return limit;
+    }
+
+    private static float smoothstep01(float t) {
+        float c = Math.max(0f, Math.min(1f, t));
+        return c * c * (3f - 2f * c);
     }
 
     private static void emitHotStrips(

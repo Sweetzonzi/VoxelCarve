@@ -5,6 +5,9 @@ import io.github.sweetzonzi.voxel_carve.api.TerrainVoxelDamage;
 import io.github.sweetzonzi.voxel_carve.api.VoxelCarveProfile;
 import io.github.sweetzonzi.voxel_carve.api.VoxelCarveResult;
 import io.github.sweetzonzi.voxel_carve.api.VoxelMath;
+import io.github.sweetzonzi.voxel_carve.api.VoxelFieldCarve;
+import io.github.sweetzonzi.voxel_carve.api.VoxelSurfaceStyle;
+import java.util.List;
 import io.github.sweetzonzi.voxel_carve.api.async.VoxelCarveCollector;
 import io.github.sweetzonzi.voxel_carve.api.async.VoxelCarveOpMeta;
 import io.github.sweetzonzi.voxel_carve.api.async.VoxelDamageListener;
@@ -46,6 +49,60 @@ public final class VoxelCarveGameTest {
 
     private static final String TEMPLATE = "empty_platform";
     private static final String BATCH = "voxelCarve";
+
+    @GameTest(template = TEMPLATE, batch = BATCH, timeoutTicks = 120)
+    public static void fieldHonorsTargetsAndAssumedAir(GameTestHelper helper) {
+        ServerLevel level = helper.getLevel();
+        clearArea(helper);
+        BlockPos wall = helper.absolutePos(new BlockPos(2, 2, 2));
+        BlockPos support = wall.east();
+        BlockPos kept = wall.south(2);
+        BlockPos forbidden = wall.north(2);
+        level.setBlockAndUpdate(wall, Blocks.STONE.defaultBlockState());
+        level.setBlockAndUpdate(support, Blocks.STONE.defaultBlockState());
+        level.setBlockAndUpdate(wall.west(), Blocks.STONE.defaultBlockState());
+        level.setBlockAndUpdate(kept, Blocks.STONE.defaultBlockState());
+        level.setBlockAndUpdate(forbidden, Blocks.BEDROCK.defaultBlockState());
+        var slab = VoxelFieldCarve.fromCorners((x, y, z) -> z >= kept.getZ() ? -1 : (wall.getX() - x) + .75f)
+            .targets(List.of(wall, kept, forbidden, wall.above())).build();
+        var first = TerrainVoxelDamage.carveField(level, slab, VoxelCarveProfile.CLEAN);
+        helper.assertTrue(first.handled(wall) && first.handled(kept), "Expected wall and retained target");
+        helper.assertTrue(!first.handled(forbidden) && !first.handled(wall.above()), "Bedrock and air must be rejected");
+        helper.assertTrue(first.stats().newlyCarvedVoxels() == 3072 && first.stats().collapsedBlocks() == 0,
+            "Supported slice must survive " + first.stats());
+        helper.assertTrue(!TerrainVoxelDamage.hasDamage(level, support), "Non-target changed");
+        var deeper = VoxelFieldCarve.fromCorners((x, y, z) -> (wall.getX() - x) + .8125f)
+            .targets(List.of(wall)).assumeEmpty(List.of(support)).build();
+        var second = TerrainVoxelDamage.carveField(level, deeper, VoxelCarveProfile.CLEAN);
+        helper.assertTrue(second.handled(wall) && second.stats().collapsedBlocks() == 1 && level.getBlockState(wall).isAir(),
+            "Unsupported slice should collapse " + second.stats());
+        helper.assertTrue(level.getBlockState(support).is(Blocks.STONE), "Assumed air is read-only");
+        helper.succeed();
+    }
+
+    @GameTest(template = TEMPLATE, batch = BATCH, timeoutTicks = 120)
+    public static void asyncFieldRechecksWorldAndKeepsSurface(GameTestHelper helper) {
+        ServerLevel level = helper.getLevel();
+        clearArea(helper);
+        BlockPos pos = helper.absolutePos(new BlockPos(2, 2, 2));
+        BlockPos stale = pos.east(2);
+        level.setBlockAndUpdate(pos, Blocks.STONE.defaultBlockState());
+        level.setBlockAndUpdate(stale, Blocks.STONE.defaultBlockState());
+        var field = VoxelFieldCarve.fromCorners((x, y, z) -> x >= stale.getX() ? 1 : (pos.getX() - x) + .375f)
+            .targets(List.of(pos, stale)).build();
+        var profile = VoxelCarveProfile.CLEAN.withSurface(VoxelSurfaceStyle.BLOCKY);
+        CompletableFuture.runAsync(() -> VoxelCarveCollector.enqueueField(level, field, profile)).join();
+        level.setBlockAndUpdate(stale, Blocks.BEDROCK.defaultBlockState());
+        VoxelCarveCollector.drainPending(level);
+        long[] raw = VoxelMath.computeFieldDelta(pos, VoxelMath.FULL_BLOCK_MASK, null, null, field, profile);
+        long[] prune = VoxelMath.computeFloatingPruneDelta(VoxelMath.FULL_BLOCK_MASK, raw, dir -> null);
+        if (prune != null) for (int i = 0; i < raw.length; i++) raw[i] |= prune[i];
+        var section = VoxelCarveCollector.copySectionHoleMasks(level, SectionPos.of(pos));
+        int index = VoxelMath.sectionLocalIndex(pos.getX() & 15, pos.getY() & 15, pos.getZ() & 15);
+        helper.assertTrue(section != null && java.util.Arrays.equals(section.get(index), raw), "Field surface mismatch");
+        helper.assertTrue(!TerrainVoxelDamage.hasDamage(level, stale), "Stale target must be rechecked");
+        helper.succeed();
+    }
 
     @GameTest(template = TEMPLATE, batch = BATCH, timeoutTicks = 120)
     public static void carvedHalfBlockUpdatesCollisionSuffocationAndLight(GameTestHelper helper) {

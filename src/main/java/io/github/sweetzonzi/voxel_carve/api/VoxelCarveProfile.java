@@ -18,13 +18,14 @@ package io.github.sweetzonzi.voxel_carve.api;
  * VoxelCarveProfile laser = VoxelCarveProfile.thermal(0.05f, seed);
  * }</pre>
  *
- * @param roughness 边缘毛刺强度，范围 {@code [0, 1]}：{@code 0} 表示平整几何切口（如光束），
+ * @param roughness 边缘毛刺强度，范围 {@code [0, 1]}：{@code 0} 关闭扰动（块状分组仍保留），
  *                  {@code 0.3~0.5} 表示粗糙崩裂边缘（如弹孔、爆破缺口）
+ * @param surface   几何切面，独立于焦黑和红热
  * @param seed      世界空间噪声种子，确保跨方块与跨 Section 边界的毛刺连续且双端确定性一致
  * @param scorch    静态焦黑烟熏强度，范围 {@code [0, 1]}：{@code 0} 为原材质自然暗壁，{@code 1} 为重度炭黑焦痕
  * @param heat      初始红热发光强度，范围 {@code [0, 1]}：{@code 0} 不发光，{@code 0.4} 暗红余温，{@code 1} 炽白熔融冷却
  */
-public record VoxelCarveProfile(float roughness, int seed, float scorch, float heat) {
+public record VoxelCarveProfile(float roughness, int seed, float scorch, float heat, VoxelSurfaceStyle surface) {
 
     /** 平整无毛刺切口单例（{@code roughness = 0, seed = 0, scorch = 0, heat = 0}，适用于冷切割或标准几何测试）。 */
     public static final VoxelCarveProfile CLEAN = new VoxelCarveProfile(0f, 0, 0f, 0f);
@@ -33,14 +34,36 @@ public record VoxelCarveProfile(float roughness, int seed, float scorch, float h
      * 规范构造器：自动将 {@code roughness}、{@code scorch}、{@code heat} 钳位到 {@code [0, 1]}（NaN/Infinity 归零）。
      *
      * @param roughness 边缘毛刺强度，范围 {@code [0, 1]}
+     * @param surface   几何切面
      * @param seed      世界空间噪声种子
      * @param scorch    静态焦黑烟熏强度，范围 {@code [0, 1]}
      * @param heat      初始红热发光强度，范围 {@code [0, 1]}
      */
     public VoxelCarveProfile {
+        java.util.Objects.requireNonNull(surface, "surface");
         roughness = clamp01(roughness);
         scorch = clamp01(scorch);
         heat = clamp01(heat);
+    }
+
+    /**
+     * 使用原有的双频扰动。
+     * @param roughness 边缘毛刺强度
+     * @param seed 世界空间种子
+     * @param scorch 静态焦黑强度
+     * @param heat 初始余热
+     */
+    public VoxelCarveProfile(float roughness, int seed, float scorch, float heat) {
+        this(roughness, seed, scorch, heat, VoxelSurfaceStyle.STANDARD);
+    }
+
+    /**
+     * 仅切换几何切面，保留种子、粗糙度、焦黑与红热。
+     * @param style 几何切面
+     * @return 使用目标切面的轮廓
+     */
+    public VoxelCarveProfile withSurface(VoxelSurfaceStyle style) {
+        return new VoxelCarveProfile(roughness, seed, scorch, heat, style);
     }
 
     /**
@@ -93,7 +116,7 @@ public record VoxelCarveProfile(float roughness, int seed, float scorch, float h
      * @return 新的 {@link VoxelCarveProfile} 实例
      */
     public VoxelCarveProfile withScorch(float scorch) {
-        return new VoxelCarveProfile(this.roughness, this.seed, scorch, this.heat);
+        return new VoxelCarveProfile(this.roughness, this.seed, scorch, this.heat, surface);
     }
 
     /**
@@ -103,7 +126,7 @@ public record VoxelCarveProfile(float roughness, int seed, float scorch, float h
      * @return 新的 {@link VoxelCarveProfile} 实例
      */
     public VoxelCarveProfile withHeat(float heat) {
-        return new VoxelCarveProfile(this.roughness, this.seed, this.scorch, heat);
+        return new VoxelCarveProfile(this.roughness, this.seed, this.scorch, heat, surface);
     }
 
     /**

@@ -23,6 +23,13 @@
 
 ![不同口径与破坏风格对比](docs/media/caliber_comparison.png)
 
+### 四种表面切面风格实拍对比（`CLEAN / STANDARD / CHIPPED / BLOCKY`）
+
+| 球形坑（`carveSphere`，r = 2.12，seed = 42） | 自由双腔（`VoxelFieldCarve.fromCorners`，seed = 42） |
+| :---: | :---: |
+| ![球形坑四风格对比](docs/media/surface_styles_sphere.png) | ![自由双腔四风格对比](docs/media/surface_styles_field.png) |
+| 同一平滑石体块上的四种切面对比，清晰区分光滑基准、细毛刺、成片崩裂与块状剥落 | 共享角点体积场跨方块零接缝，支持任意非球形/多腔复合破口 |
+
 ### 红热余温冷却与世界时钟渐进愈合
 
 | 红热 → 冷却（黄昏实机） | 世界时钟向心渐进愈合（加速演示） |
@@ -66,6 +73,8 @@ dependencies {
 }
 ```
 
+开发版 `1.1.0` 包含下文的表面风格和自由空腔。联调时在本库运行 `./gradlew publishToMavenLocal`，在调用方启用 `mavenLocal()` 并将两个依赖版本改为 `1.1.0`。协议版本已升为 `2`，服务端和客户端需同时升级。旧的二参、四参轮廓构造器保留，使用 record 解构的源码需适配新增的 `surface` 分量。
+
 ## 快速上手
 
 ### 1. 主线程雕刻与破坏风格
@@ -84,6 +93,35 @@ TerrainVoxelDamage.carveCone(serverLevel, entryPos, exitPos, 0.12f, 0.22f, apfsd
 // 爆炸冲击坑（带掩体衰减的逐方块半径 + 重度焦黑与红热）
 TerrainVoxelDamage.carveSpherePerBlock(serverLevel, blastCenter, perBlockRadii, VoxelCarveProfile.blast(0.65f, seed));
 ```
+
+### 1.1.0 通用切面与自由空腔
+
+球、单块球、逐块球、直孔、变径孔和自由空腔都接收同一个 `VoxelCarveProfile`。旧调用默认使用 `STANDARD`。焦黑和余热仍独立占用原 `styleByte` 的高低各四位。
+
+| 想要的效果 | 轮廓 |
+| --- | --- |
+| 平滑基准 | `VoxelCarveProfile.CLEAN` |
+| 常规毛刺 | `VoxelCarveProfile.rough(0.55f, seed)` |
+| 成片崩裂 | `profile.withSurface(VoxelSurfaceStyle.CHIPPED)` |
+| 块状剥落 | `profile.withSurface(VoxelSurfaceStyle.BLOCKY)` |
+
+`BLOCKY` 按世界格网分组，宽度为 1、2、4、8 个微体素。粗糙度为零时仍保留方形台阶。球和圆台按半径限制组宽，通道保留端面裁剪和中心线。逐块球仍服从各块自己的半径，连续不规则坑壁可用共享角点场。
+
+```java
+var profile = VoxelCarveProfile.blast(0.55f, seed).withSurface(VoxelSurfaceStyle.BLOCKY);
+var field = VoxelFieldCarve.fromVolume(footprint, 1.0f, 0.20f)
+    .targets(rim)
+    .assumeEmpty(confirmedCore)
+    .origin(blastCenter)
+    .build();
+var result = TerrainVoxelDamage.carveField(serverLevel, field, profile);
+```
+
+- `footprint` 是调用方已筛选的整格体积，包含核心和外壳。平滑半径取 0 到 4 格，正内缩减小空腔。孤立薄层可能低于整格采样精度。
+- `targets` 唯一可写。可选的 `assumeEmpty` 只移除本轮邻面支撑，必须与目标互斥，调用方负责实际清空。`result.handled(pos)` 包括已接管但有意保留的方块，`result.stats()` 只统计实际破坏。
+- 已有空间求解器时可改用 `VoxelFieldCarve.fromCorners((x, y, z) -> (topY - y) + 0.25f)`。格点余量以格为单位，正值挖除。先用整数或双精度做坐标差，避免远坐标的浮点精度损失。每个唯一角点只采样一次，以 1/64 格量化并饱和到 ±127，双端从同一份角点插值。
+- `VoxelMath.computeFieldDelta` 只算单块新增位。异步调用 `VoxelCarveCollector.enqueueField` 时，主线程在合入时读取实时世界。预计算球和圆台掩码时请用 `new VoxelCarveOpMeta.Sphere(center, qRadius, profile)` 或 `new VoxelCarveOpMeta.Cone(start, end, r0, r1, profile)`。只传 `styleByte` 会丢失切面类型。
+- 服务端先应用原始挖除与初次坍塌，再固定邻面并统一修剪一轮。客户端只需目标方块原有的实心和孔洞基线。常见修剪模式复用区段索引的空闲位，特殊支撑组合增加 2 字节，必要时每个局部接触面再加 32 字节。无需等待邻区段或传输修剪结果。初次追踪仍走快照。
 
 ### 2. 射线穿深切片遍历
 

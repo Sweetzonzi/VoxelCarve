@@ -21,6 +21,13 @@
 
 ![Caliber and destruction style comparison](docs/media/caliber_comparison.png)
 
+### Surface Fracture Styles In-Game (`CLEAN / STANDARD / CHIPPED / BLOCKY`)
+
+| Sphere Cavity (`carveSphere`, r = 2.12, seed = 42) | Twin-Lobe Shared Field (`VoxelFieldCarve.fromCorners`, seed = 42) |
+| :---: | :---: |
+| ![Sphere 4-style comparison](docs/media/surface_styles_sphere.png) | ![Shared field 4-style comparison](docs/media/surface_styles_field.png) |
+| Same geometry on Smooth Stone comparing clean, standard roughness, layered chipping, and blocky steps | Cross-block seamless shared-corner field for arbitrary irregular or multi-lobe cavities |
+
 ### Blackbody Cooling Glow & Progressive Inward Recovery
 
 | Red-Hot → Cooled Charcoal (Zero Chunk Rebake) | World-Clock Inward Progressive Recovery (Sped Up) |
@@ -80,6 +87,26 @@ TerrainVoxelDamage.carveCone(serverLevel, entryPos, exitPos, 0.12f, 0.22f, apfsd
 // Lock-free submission from an async physics/ballistics worker thread
 VoxelCarveCollector.enqueueCone(serverLevel, entryPos, exitPos, 0.12f, 0.22f, apfsds);
 ```
+
+## Surface styles and shared fields in 1.1.0
+
+For local development, run `./gradlew publishToMavenLocal`, enable `mavenLocal()` in the consumer, and use version `1.1.0` for both dependencies above. Upgrade both peers to network protocol 2. Existing two- and four-argument profile constructors retain `STANDARD` sampling. Record patterns must account for the new surface component.
+
+```java
+var profile = VoxelCarveProfile.blast(0.55f, seed).withSurface(VoxelSurfaceStyle.BLOCKY);
+var field = VoxelFieldCarve.fromVolume(footprint, 1.0f, 0.20f)
+    .targets(rim)
+    .assumeEmpty(confirmedCore)
+    .origin(blastCenter)
+    .build();
+var result = TerrainVoxelDamage.carveField(serverLevel, field, profile);
+```
+
+- All six geometry entry points accept the same profile. Use `CLEAN` for a smooth reference, `STANDARD` for the original noise, `CHIPPED` for correlated chips or `BLOCKY` for world-aligned steps. Zero roughness leaves grouping active. Small bores retain the centerline.
+- The volume includes the core and rim. Positive inset shrinks the cavity. Only targets may change. Optional, disjoint `assumeEmpty` blocks affect support only. The caller clears those blocks. Check `result.handled(pos)` for accepted targets including intentionally preserved ones.
+- Alternatively use `VoxelFieldCarve.fromCorners(sampler)`. Return a signed margin in blocks, positive inside the cut. Subtract world coordinates before converting to float. Each unique node is sampled once, quantized in 1/64 block units and clamped to ±127.
+- Use `VoxelMath.computeFieldDelta` for raw per-block deltas or `VoxelCarveCollector.enqueueField` for deferred processing against current world state. For precomputed spheres and cones use the `VoxelCarveOpMeta` constructors accepting the full profile to preserve the surface.
+- Pruning uses frozen support after the raw cuts and initial collapses. Given the same target baseline, the client needs no neighboring section updates. Common support modes fit in the target index. Exceptional configurations use two extra bytes plus 32 bytes per necessary partial face. Initial tracking still uses snapshots.
 
 ## Performance Benchmarks
 

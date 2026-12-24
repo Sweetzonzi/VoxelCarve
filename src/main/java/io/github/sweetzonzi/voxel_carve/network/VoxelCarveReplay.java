@@ -1,0 +1,83 @@
+package io.github.sweetzonzi.voxel_carve.network;
+
+import io.github.sweetzonzi.voxel_carve.api.VoxelCarveProfile;
+import io.github.sweetzonzi.voxel_carve.core.VoxelBitMath;
+import io.github.sweetzonzi.voxel_carve.core.VoxelCarveMath;
+import io.github.sweetzonzi.voxel_carve.core.VoxelPruneSupport;
+import io.github.sweetzonzi.voxel_carve.network.SectionVoxelOpsPayload.Op;
+import net.minecraft.core.BlockPos;
+import net.minecraft.world.phys.Vec3;
+import org.jetbrains.annotations.Nullable;
+
+/** Shared by the client and headless packet tests. Requires only the target's own baseline. */
+public final class VoxelCarveReplay {
+    private final Op.Carve op;
+    private final VoxelCarveProfile profile;
+    private final Vec3 start;
+    private final Vec3 end;
+    private final @Nullable Vec3 effectCenter;
+
+    /**
+     * Cache per-operation parameters outside the block loop.
+     * @param op decoded primitive
+     */
+    public VoxelCarveReplay(Op.Carve op) {
+        this.op = op;
+        profile = op.profile();
+        if (op instanceof Op.ConeCarve cone) {
+            start = new Vec3(cone.startX(), cone.startY(), cone.startZ());
+            end = new Vec3(cone.endX(), cone.endY(), cone.endZ());
+            effectCenter = start.lerp(end, 0.5);
+        } else if (op instanceof Op.PerBlockSphere sphere) {
+            start = end = new Vec3(sphere.originX(), sphere.originY(), sphere.originZ());
+            effectCenter = start;
+        } else {
+            start = end = Vec3.ZERO;
+            effectCenter = ((Op.FieldCarve) op).field().origin();
+        }
+    }
+
+    /**
+     * Reference point for local debris.
+     * @param pos target block
+     * @return effect origin or the block center for an undirected field
+     */
+    public Vec3 effectCenter(BlockPos pos) {
+        return effectCenter == null ? pos.getCenter() : effectCenter;
+    }
+
+    /**
+     * 计算目标方块的确定性焦黑等级（零额外网络字节；{@link Op.FieldCarve} 带原点时按连续径向距离衰减）。
+     *
+     * @param pos 目标方块世界坐标
+     * @return 目标方块的焦黑等级（{@code 0..15}）
+     */
+    public int scorchLevelFor(BlockPos pos) {
+        int base = VoxelCarveProfile.unpackScorchLevel(op.styleByte());
+        if (op instanceof Op.FieldCarve fc && fc.field().origin() != null && base > 0) {
+            return VoxelCarveMath.radialScorchLevel(fc.field().origin(), pos, base);
+        }
+        return base;
+    }
+
+    /**
+     * Reconstruct the carve and prune without reading neighboring sections.
+     * @param index position in the operation's target list
+     * @param pos world block coordinate
+     * @param solid original solid mask
+     * @param prior pre-operation holes, if any
+     * @return new holes including pruning, or null for no change
+     */
+    public long @Nullable [] delta(int index, BlockPos pos, long[] solid, long @Nullable [] prior) {
+        long[] raw = switch (op) {
+            case Op.PerBlockSphere s -> VoxelCarveMath.computeSphereDelta(pos, solid, prior, null,
+                start, VoxelBitMath.dequantizeRadius(s.quantizedRadii()[index]), profile);
+            case Op.ConeCarve c -> VoxelCarveMath.computeConeDelta(pos, solid, prior, null,
+                start, end, c.startRadius(), c.endRadius(), profile);
+            case Op.FieldCarve f -> VoxelCarveMath.computeFieldDelta(pos, solid, prior, null, f.field(), profile);
+        };
+        VoxelPruneSupport support = op.supports()[index];
+        if (raw != null && support != null) support.mergePrune(solid, prior, raw);
+        return raw;
+    }
+}

@@ -488,6 +488,18 @@ class VoxelCarveCoreTest {
     }
 
     @Test
+    void radialScorchDecaysSmoothlyWithDistanceFromOrigin() {
+        Vec3 origin = new Vec3(0.5, 0.5, 0.5);
+        int near = VoxelCarveMath.radialScorchLevel(origin, new BlockPos(1, 0, 0), 12);
+        int mid = VoxelCarveMath.radialScorchLevel(origin, new BlockPos(3, 0, 0), 12);
+        int far = VoxelCarveMath.radialScorchLevel(origin, new BlockPos(6, 0, 0), 12);
+        assertEquals(12, near);
+        assertTrue(near > mid && mid > far && far >= 1, "Expected smooth radial decay: " + near + " > " + mid + " > " + far);
+        assertEquals(0, VoxelCarveMath.radialScorchLevel(origin, new BlockPos(1, 0, 0), 0));
+        assertEquals(12, VoxelCarveMath.radialScorchLevel(null, new BlockPos(5, 0, 0), 12));
+    }
+
+    @Test
     void carveProfileStylePackingHeatQuadsAndBlackbodyCurveWork() {
         VoxelCarveProfile blast = VoxelCarveProfile.blast(0.65f, 123);
         byte packed = blast.packStyleByte();

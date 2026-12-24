@@ -367,4 +367,22 @@ public final class VoxelMath {
     ) {
         return VoxelFloatingPruner.computePruneDelta(originalSolid, currentHoles, neighbors);
     }
+
+    /**
+     * 计算单个目标块的新增挖空位。纯计算，不修剪、不坍塌。
+     * @param pos 世界方块坐标
+     * @param originalSolid 原始实心掩码
+     * @param existingHoles 已经生效的孔洞，可为 null
+     * @param pendingHoles 工作线程叠加孔洞，可为 null
+     * @param field 量化场
+     * @param profile 轮廓参数
+     * @return 新增掩码，无新增或非目标时为 null
+     */
+    public static long @Nullable [] computeFieldDelta(
+        @NotNull BlockPos pos, long @NotNull [] originalSolid,
+        long @Nullable [] existingHoles, long @Nullable [] pendingHoles,
+        @NotNull VoxelFieldCarve field, @NotNull VoxelCarveProfile profile
+    ) {
+        return VoxelCarveMath.computeFieldDelta(pos, originalSolid, existingHoles, pendingHoles, field, profile);
+    }
 }
