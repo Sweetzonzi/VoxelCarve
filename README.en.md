@@ -13,6 +13,21 @@
 
 **VoxelCarve** is a lightweight, **pure-Java, zero-runtime-dependency** `16×16×16` sub-voxel terrain destruction library for Minecraft (`1.21.1` NeoForge), built for firearm, artillery, vehicle, explosion, and beam weapon mods.
 
+## Showcase
+
+### Caliber & Destruction Style Comparison
+
+> Left to right: 7.62mm cold kinetic rifle holes (Oak) → 30mm AP autocannon burst (Stone Bricks) → 125mm APFSDS tapered cone with glow (Bricks) → Thermal beam bore (Iron Block) → 120mm HE blast crater with 2-tier outer soot halo (Bricks)
+
+![Caliber and destruction style comparison](docs/media/caliber_comparison.png)
+
+### Blackbody Cooling Glow & Progressive Inward Recovery
+
+| Red-Hot → Cooled Charcoal (Zero Chunk Rebake) | World-Clock Inward Progressive Recovery (Sped Up) |
+| :---: | :---: |
+| ![Heat cooling glow showcase](docs/media/heat_cooling.gif) | ![Progressive inward recovery showcase](docs/media/progressive_recovery.gif) |
+| White-hot → orange → crimson → ember → scorched charcoal + smoke wisps | 6-neighbor bit-parallel inward growth + scorch decay + entity-safe deferral |
+
 ## Features
 
 - **16³ Sub-Voxel Carving**: Sphere, single-block sphere, per-block variable-radius sphere shell, cylinder tunnel, and tapered cone carving with seamless cross-block 3D fractal roughness.
