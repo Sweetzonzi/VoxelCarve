@@ -4,6 +4,7 @@ import io.github.sweetzonzi.voxel_carve.VoxelCarve;
 import io.github.sweetzonzi.voxel_carve.api.VoxelBlockProvider;
 import io.github.sweetzonzi.voxel_carve.api.VoxelCarveProfile;
 import io.github.sweetzonzi.voxel_carve.api.VoxelCarveResult;
+import io.github.sweetzonzi.voxel_carve.api.VoxelCarveTags;
 import io.github.sweetzonzi.voxel_carve.api.VoxelSliceVisitor;
 import io.github.sweetzonzi.voxel_carve.api.async.VoxelCarveOpMeta;
 import io.github.sweetzonzi.voxel_carve.api.async.VoxelDamageListener;
@@ -276,10 +277,24 @@ public final class LevelVoxelDamageManager {
     }
 
     /**
+     * 判断方块状态是否通过数据驱动标签黑/白名单校验（{@link VoxelCarveTags#UNCARVABLE} / {@link VoxelCarveTags#CARVABLE}）。
+     * <p>
+     * <b>线程安全：</b>基于只读 {@code Holder} 标签集，任意线程安全（含异步工作线程）。
+     *
+     * @param state 待检查的方块状态
+     * @return 允许雕刻返回 {@code true}；被黑名单拒绝或未命中白名单返回 {@code false}
+     */
+    public static boolean passesBlockTagFilter(@NotNull BlockState state) {
+        if (state.is(VoxelCarveTags.UNCARVABLE)) return false;
+        if (VoxelDamageSettings.useBlockWhitelist() && !state.is(VoxelCarveTags.CARVABLE)) return false;
+        return true;
+    }
+
+    /**
      * 判断服务端指定坐标与状态的方块是否允许进行微体素雕刻。
      * <p>
      * 排除空气、带方块实体的方块、非 {@link RenderShape#MODEL} 渲染形态、世界边界外方块、不可破坏方块
-     * （{@code destroySpeed < 0}）以及无实心碰撞体素的方块。
+     * （{@code destroySpeed < 0}）、未通过 {@link #passesBlockTagFilter} 标签过滤的方块，以及无实心碰撞体素的方块。
      *
      * @param level 服务端世界
      * @param pos   方块坐标
@@ -293,6 +308,7 @@ public final class LevelVoxelDamageManager {
         if (!level.getWorldBorder().isWithinBounds(pos)) return false;
         float destroySpeed = state.getDestroySpeed(level, pos);
         if (destroySpeed < 0f) return false;
+        if (!passesBlockTagFilter(state)) return false;
         return VoxelSolidMaskCache.getSolidCount(state) > 0;
     }
 
@@ -308,6 +324,7 @@ public final class LevelVoxelDamageManager {
         if (state.getRenderShape() != RenderShape.MODEL) return false;
         float destroySpeed = state.getDestroySpeed(EmptyBlockGetter.INSTANCE, BlockPos.ZERO);
         if (destroySpeed < 0f) return false;
+        if (!passesBlockTagFilter(state)) return false;
         return VoxelSolidMaskCache.getSolidCount(state) > 0;
     }
 

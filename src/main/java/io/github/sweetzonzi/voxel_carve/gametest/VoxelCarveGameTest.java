@@ -194,7 +194,7 @@ public final class VoxelCarveGameTest {
         });
     }
 
-    @GameTest(template = TEMPLATE, batch = BATCH, timeoutTicks = 120)
+    @GameTest(template = TEMPLATE, batch = "voxelCarveRecovery", timeoutTicks = 120)
     public static void progressiveRecoveryGrowsOnWorldClockAndDefersWhenEntityBlocksCollision(GameTestHelper helper) {
         ServerLevel level = helper.getLevel();
         clearArea(helper);
@@ -266,6 +266,45 @@ public final class VoxelCarveGameTest {
         } catch (Throwable t) {
             VoxelDamageSettings.setTestOverride(null);
             throw t;
+        }
+    }
+
+    @GameTest(template = TEMPLATE, batch = "voxelCarveWhitelist", timeoutTicks = 40)
+    public static void blockWhitelistModeBlocksNonWhitelistedBlocks(GameTestHelper helper) {
+        ServerLevel level = helper.getLevel();
+        clearArea(helper);
+
+        BlockPos targetPos = helper.absolutePos(new BlockPos(2, 1, 2));
+        helper.setBlock(2, 1, 2, Blocks.STONE);
+        Vec3 center = new Vec3(targetPos.getX() + 0.5, targetPos.getY() + 0.5, targetPos.getZ() + 0.5);
+
+        // 启用白名单模式（默认 #voxel_carve:carvable 为空）时，石头不得被雕刻
+        VoxelDamageSettings.setTestOverride(new VoxelDamageSettings.Snapshot(
+            true, 0.12f, false, 600, 20, 512, 2, 0.20f, true
+        ));
+        try {
+            helper.assertTrue(!TerrainVoxelDamage.isBlockCarvable(level, targetPos),
+                "白名单模式下未加入 #voxel_carve:carvable 的石头应判定不可雕刻");
+            VoxelCarveResult blocked = TerrainVoxelDamage.carveSphereInBlock(
+                level, targetPos, center, 0.30f, VoxelCarveProfile.CLEAN
+            );
+            helper.assertTrue(blocked.newlyCarvedVoxels() == 0 && !TerrainVoxelDamage.hasDamage(level, targetPos),
+                "白名单模式下未加白名单的石头不得产生任何微体素损伤");
+
+            // 切回默认黑名单模式后，同一方块应可正常雕刻
+            VoxelDamageSettings.setTestOverride(new VoxelDamageSettings.Snapshot(
+                true, 0.12f, false, 600, 20, 512, 2, 0.20f, false
+            ));
+            helper.assertTrue(TerrainVoxelDamage.isBlockCarvable(level, targetPos),
+                "切回黑名单模式后石头应可雕刻");
+            VoxelCarveResult allowed = TerrainVoxelDamage.carveSphereInBlock(
+                level, targetPos, center, 0.30f, VoxelCarveProfile.CLEAN
+            );
+            helper.assertTrue(allowed.newlyCarvedVoxels() > 0 && TerrainVoxelDamage.hasDamage(level, targetPos),
+                "黑名单模式下石头应正常产生微体素损伤");
+            helper.succeed();
+        } finally {
+            VoxelDamageSettings.setTestOverride(null);
         }
     }
 

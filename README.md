@@ -60,9 +60,9 @@ repositories {
 }
 
 dependencies {
-    implementation 'io.github.sweetzonzi:voxel_carve-1.21.1-neoforge:1.0.0'
+    implementation 'io.github.sweetzonzi:voxel_carve-1.21.1-neoforge:1.1.0'
     // 可选：通过 NeoForge Jar-in-Jar 随模组打包（保持独立子 JAR 边界即可满足 LGPL-3.0 要求）
-    jarJar 'io.github.sweetzonzi:voxel_carve-1.21.1-neoforge:1.0.0'
+    jarJar 'io.github.sweetzonzi:voxel_carve-1.21.1-neoforge:1.1.0'
 }
 ```
 
@@ -117,7 +117,10 @@ VoxelCarveCollector.enqueueBlockDelta(serverLevel, pos, state, deltaMask, scorch
 | `voxel_carve-server.toml` | `recoveryStepTicks` | `20`（1 秒/层） | 向心逐层生长节拍间隔（`0` = 到期一次性瞬间复原） |
 | `voxel_carve-server.toml` | `maxDamagedBlocksPerChunk` | `512` | 单区块受损方块存储上限 |
 | `voxel_carve-server.toml` | `halfVoxelCollisionThreshold` | `0.20` | `2×2×2` 半格象限清空比例阈值（`0` = 禁用半格碰撞） |
+| `voxel_carve-server.toml` | `useBlockWhitelist` | `false` | `false` 为黑名单模式（排除 `#voxel_carve:uncarvable`）；`true` 为白名单模式（仅允许 `#voxel_carve:carvable`） |
 | `voxel_carve-client.toml` | `clientRebuildIntervalTicks` | `2` | 客户端区块重烘合并节流间隔（tick） |
+
+> 数据包方块标签（支持 `/reload` 热重载）：`data/voxel_carve/tags/block/uncarvable.json`（黑名单，优先级最高）与 `data/voxel_carve/tags/block/carvable.json`（白名单）。
 
 ## 性能基准
 
