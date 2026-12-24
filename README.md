@@ -77,9 +77,9 @@ repositories {
 }
 
 dependencies {
-    implementation 'io.github.sweetzonzi:voxel_carve-1.21.1-neoforge:1.1.0'
+    implementation 'io.github.sweetzonzi:voxel_carve-1.21.1-neoforge:1.1.1'
     // 可选：通过 NeoForge Jar-in-Jar 随模组打包（保持独立子 JAR 边界即可满足 LGPL-3.0 要求）
-    jarJar 'io.github.sweetzonzi:voxel_carve-1.21.1-neoforge:1.1.0'
+    jarJar 'io.github.sweetzonzi:voxel_carve-1.21.1-neoforge:1.1.1'
 }
 ```
 
