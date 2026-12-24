@@ -483,7 +483,12 @@ public final class LevelVoxelDamageManager {
      * @param visitor     切片回调访问器
      */
     public void walkSolidSlices(@NotNull Vec3 start, @NotNull Vec3 end, float probeRadius, @NotNull VoxelSliceVisitor visitor) {
-        VoxelSliceWalker.walk(mainThreadProvider, start, end, probeRadius, visitor);
+        mainThreadProvider.reset();
+        try {
+            VoxelSliceWalker.walk(mainThreadProvider, start, end, probeRadius, visitor);
+        } finally {
+            mainThreadProvider.reset();
+        }
     }
 
     // ==================== 主线程权威雕刻 ====================
@@ -1936,6 +1941,13 @@ public final class LevelVoxelDamageManager {
 
         MainThreadVoxelBlockProvider(LevelVoxelDamageManager manager) {
             this.manager = manager;
+        }
+
+        void reset() {
+            cachedChunkX = Integer.MIN_VALUE;
+            cachedChunkZ = Integer.MIN_VALUE;
+            cachedChunk = null;
+            cachedChunkDamage = null;
         }
 
         private @Nullable LevelChunk resolveChunk(int bx, int bz) {
