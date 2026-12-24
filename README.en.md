@@ -80,9 +80,9 @@ Measured on Java 21 (`.\gradlew.bat --offline benchmark`, warmed up, `ThreadMXBe
 | **Network sync (1x 120mm HE 40-block shell)** | `199 B` (**102.9×** smaller than raw `20.5 KB`) |
 | **Network sync (40-block world-clock recovery wave)** | `87 B/step` (**235.4×** smaller; full 8s heal ≈ `696 B` total) |
 
-## License
+## License & Acknowledgements
 
 `VoxelCarve` is licensed under **GNU LGPL 3.0** (see [LICENSE](LICENSE)).
 
-- Clean-room pure-Java implementation inspired by community sub-voxel terrain destruction concepts.
+- Inspired by the `16×16×16` sub-voxel terrain destruction concept pioneered in [TaCZ-Ballistic](https://github.com/b121918/TaCZ-Ballistic) (GPL-3.0). `VoxelCarve` is an independent clean-room pure-Java implementation with its own ray-slice traversal, bit-parallel strip mesher, deterministic op sync, `2×2×2` collision/lighting, world-clock progressive recovery, scorch/heat visuals, and async collector architecture.
 - Mods under MIT, Apache-2.0, BSD, or other licenses may depend on or bundle `VoxelCarve` via standard NeoForge/Forge **Jar-in-Jar (JiJ)** without changing their own license, provided the bundled `voxel_carve` JAR remains an independent, replaceable sub-JAR (do not shadow/merge its classes into your mod JAR) and attribution with source link is included.
