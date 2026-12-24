@@ -118,9 +118,9 @@ VoxelCarveCollector.enqueueBlockDelta(serverLevel, pos, state, deltaMask, scorch
 | **网络同步（1 发 120mm HE 炸 40 块）** | `199 B`（相比原始 `20.5 KB` 节省 **102.9×**） |
 | **网络同步（40 块世界时钟向心恢复波）** | `87 B/步`（节省 **235.4×**；8 秒完全复原总计约 `696 B`） |
 
-## 开源协议
+## 开源协议与致谢
 
 本项目基于 **GNU LGPL 3.0** 协议开源（详见 [LICENSE](LICENSE)）。
 
-- 本项目为纯 Java 洁净实现，功能灵感参考了社区微体素地形破坏方案。
+- 地形 `16×16×16` 微体素破坏的概念灵感致谢并参考了开源项目 [TaCZ-Ballistic](https://github.com/b121918/TaCZ-Ballistic)（GPL-3.0）；本项目为独立从零编写的纯 Java 洁净实现，重新设计了核心算法、网格构建、确定性原语同步、半格碰撞/光照、世界时钟渐进恢复、焦黑红热风格与多线程收集器架构。
 - MIT、Apache-2.0、BSD 等协议的模组可以通过标准 NeoForge/Forge **Jar-in-Jar (JiJ)** 依赖或随包分发 `VoxelCarve` 而**无需更改自身开源协议**，只需保证随包的 `voxel_carve` JAR 保持为独立可替换子 JAR（不要 shadow/shade 合并其类文件到你的主 JAR 中），并在致谢/说明中保留署名与仓库链接。
