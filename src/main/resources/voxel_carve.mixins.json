@@ -9,6 +9,8 @@
     "BlockGetterVoxelClipMixin",
     "BlockStateBaseVoxelCollisionMixin",
     "ClipContextAccessor",
+    "PistonBaseBlockMixin",
+    "PistonMovingBlockEntityMixin",
     "ServerLevelVoxelDamageMixin"
   ],
   "client": [],

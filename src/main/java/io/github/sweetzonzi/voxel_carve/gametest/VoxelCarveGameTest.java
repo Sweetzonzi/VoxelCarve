@@ -11,6 +11,7 @@ import io.github.sweetzonzi.voxel_carve.api.async.VoxelCarveCollector;
 import java.util.List;
 import io.github.sweetzonzi.voxel_carve.api.async.VoxelCarveOpMeta;
 import io.github.sweetzonzi.voxel_carve.api.async.VoxelDamageListener;
+import io.github.sweetzonzi.voxel_carve.core.PistonDamageCarrier;
 import io.github.sweetzonzi.voxel_carve.core.VoxelDamageSettings;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
@@ -26,6 +27,9 @@ import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.EmptyBlockGetter;
 import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.GrassBlock;
+import net.minecraft.world.level.block.piston.PistonBaseBlock;
+import net.minecraft.world.level.block.piston.PistonMovingBlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
@@ -362,6 +366,187 @@ public final class VoxelCarveGameTest {
         } finally {
             VoxelDamageSettings.setTestOverride(null);
         }
+    }
+
+    @GameTest(template = TEMPLATE, batch = "voxelCarveTransitions", timeoutTicks = 40)
+    public static void naturalStateTransitionsPreserveCarvedDamageWhileReplacementClears(GameTestHelper helper) {
+        ServerLevel level = helper.getLevel();
+        clearArea(helper);
+
+        // 1. 泥土 -> 草方块（含半格碰撞与焦黑）-> 积雪草 -> 泥土 -> 菌丝
+        BlockPos dirtPos = helper.absolutePos(new BlockPos(1, 1, 2));
+        level.setBlockAndUpdate(dirtPos, Blocks.DIRT.defaultBlockState());
+        TerrainVoxelDamage.carveSphereInBlock(
+            level,
+            dirtPos,
+            new Vec3(dirtPos.getX() + 0.5, dirtPos.getY() + 1.05, dirtPos.getZ() + 0.5),
+            0.85f,
+            VoxelCarveProfile.CLEAN.withScorch(0.6f)
+        );
+        float initialRatio = TerrainVoxelDamage.getRemainingSolidRatio(level, dirtPos);
+        helper.assertTrue(initialRatio > 0.12f && initialRatio < 0.7f, "泥土应被削掉上半层且未坍塌: " + initialRatio);
+
+        level.setBlockAndUpdate(dirtPos, Blocks.GRASS_BLOCK.defaultBlockState());
+        helper.assertTrue(TerrainVoxelDamage.hasDamage(level, dirtPos), "泥土长草后必须保留微体素损伤");
+        helper.assertTrue(Math.abs(TerrainVoxelDamage.getRemainingSolidRatio(level, dirtPos) - initialRatio) < 1e-4f,
+            "泥土长草后剩余实心比例不得变化");
+        double grassColMaxY = level.getBlockState(dirtPos).getCollisionShape(level, dirtPos, CollisionContext.empty())
+            .max(Direction.Axis.Y);
+        helper.assertTrue(Math.abs(grassColMaxY - 0.5) < 1e-4, "长草后半格碰撞应保持 maxY=0.5，实际=" + grassColMaxY);
+
+        level.setBlockAndUpdate(dirtPos, Blocks.GRASS_BLOCK.defaultBlockState().setValue(GrassBlock.SNOWY, true));
+        helper.assertTrue(TerrainVoxelDamage.hasDamage(level, dirtPos), "草方块积雪属性变更应保留损伤");
+
+        level.setBlockAndUpdate(dirtPos, Blocks.DIRT.defaultBlockState());
+        helper.assertTrue(TerrainVoxelDamage.hasDamage(level, dirtPos), "草方块退化回泥土应保留损伤");
+
+        level.setBlockAndUpdate(dirtPos, Blocks.MYCELIUM.defaultBlockState());
+        helper.assertTrue(TerrainVoxelDamage.hasDamage(level, dirtPos), "泥土蔓延为菌丝应保留损伤");
+
+        // 2. 泥土变成几何不同的草径 -> 清除损伤
+        level.setBlockAndUpdate(dirtPos, Blocks.DIRT_PATH.defaultBlockState());
+        helper.assertTrue(!TerrainVoxelDamage.hasDamage(level, dirtPos), "变为草径（几何变化）应清除损伤");
+
+        // 3. 铜氧化保留损伤
+        BlockPos copperPos = helper.absolutePos(new BlockPos(2, 1, 2));
+        level.setBlockAndUpdate(copperPos, Blocks.COPPER_BLOCK.defaultBlockState());
+        TerrainVoxelDamage.carveSphereInBlock(
+            level, copperPos, new Vec3(copperPos.getX() + 0.5, copperPos.getY() + 0.5, copperPos.getZ() + 0.5),
+            0.28f, VoxelCarveProfile.CLEAN
+        );
+        float copperRatio = TerrainVoxelDamage.getRemainingSolidRatio(level, copperPos);
+        level.setBlockAndUpdate(copperPos, Blocks.EXPOSED_COPPER.defaultBlockState());
+        helper.assertTrue(TerrainVoxelDamage.hasDamage(level, copperPos)
+            && Math.abs(TerrainVoxelDamage.getRemainingSolidRatio(level, copperPos) - copperRatio) < 1e-4f,
+            "铜方块氧化应保留损伤与剩余比例");
+
+        // 4. 异质替换与不可雕刻方块 -> 清除损伤
+        BlockPos stonePos = helper.absolutePos(new BlockPos(3, 1, 2));
+        level.setBlockAndUpdate(stonePos, Blocks.STONE.defaultBlockState());
+        TerrainVoxelDamage.carveSphereInBlock(
+            level, stonePos, new Vec3(stonePos.getX() + 0.5, stonePos.getY() + 0.5, stonePos.getZ() + 0.5),
+            0.28f, VoxelCarveProfile.CLEAN
+        );
+        level.setBlockAndUpdate(stonePos, Blocks.OAK_PLANKS.defaultBlockState());
+        helper.assertTrue(!TerrainVoxelDamage.hasDamage(level, stonePos), "石头替换为木板必须清除损伤");
+
+        level.setBlockAndUpdate(copperPos, Blocks.BEDROCK.defaultBlockState());
+        helper.assertTrue(!TerrainVoxelDamage.hasDamage(level, copperPos), "替换为基岩必须清除损伤");
+
+        helper.succeed();
+    }
+
+    @GameTest(template = TEMPLATE, batch = "voxelCarvePiston", timeoutTicks = 120)
+    public static void pistonPushAndPullCarriesCarvedDamageAcrossPositions(GameTestHelper helper) {
+        ServerLevel level = helper.getLevel();
+        clearArea(helper);
+
+        // 行 z=2：测试正常 tick() 结算下的粘性活塞多格推动 + 拉回
+        BlockPos pistonPos = helper.absolutePos(new BlockPos(0, 1, 2));
+        BlockPos powerPos = helper.absolutePos(new BlockPos(0, 2, 2));
+        BlockPos pos1 = helper.absolutePos(new BlockPos(1, 1, 2));
+        BlockPos pos2 = helper.absolutePos(new BlockPos(2, 1, 2));
+        BlockPos pos3 = helper.absolutePos(new BlockPos(3, 1, 2));
+
+        level.setBlockAndUpdate(pistonPos, Blocks.STICKY_PISTON.defaultBlockState().setValue(PistonBaseBlock.FACING, Direction.EAST));
+        level.setBlockAndUpdate(pos1, Blocks.STONE.defaultBlockState());
+        level.setBlockAndUpdate(pos2, Blocks.DIRT.defaultBlockState());
+
+        // 轻雕活塞本体，伸出后（16px -> 12px 几何变更）应自动清除活塞本体损伤
+        TerrainVoxelDamage.carveSphereInBlock(
+            level, pistonPos, new Vec3(pistonPos.getX() + 0.5, pistonPos.getY() + 0.5, pistonPos.getZ() + 0.5),
+            0.20f, VoxelCarveProfile.CLEAN
+        );
+        // 方块 A（石头）：削掉上半层，触发半格碰撞
+        TerrainVoxelDamage.carveSphereInBlock(
+            level, pos1, new Vec3(pos1.getX() + 0.5, pos1.getY() + 1.05, pos1.getZ() + 0.5),
+            0.85f, VoxelCarveProfile.CLEAN.withScorch(0.5f)
+        );
+        // 方块 B（泥土）：小孔，剩余比例显著高于方块 A
+        TerrainVoxelDamage.carveSphereInBlock(
+            level, pos2, new Vec3(pos2.getX() + 0.5, pos2.getY() + 0.5, pos2.getZ() + 0.5),
+            0.24f, VoxelCarveProfile.CLEAN
+        );
+
+        float ratioA = TerrainVoxelDamage.getRemainingSolidRatio(level, pos1);
+        float ratioB = TerrainVoxelDamage.getRemainingSolidRatio(level, pos2);
+        helper.assertTrue(TerrainVoxelDamage.hasDamage(level, pistonPos), "活塞本体应先有损伤");
+        helper.assertTrue(ratioA < 0.7f && ratioB > 0.85f, "准备两种不同损伤比例: A=" + ratioA + ", B=" + ratioB);
+
+        // 行 z=4：测试 finalTick() 提前结算路径与搬运态承载接口
+        BlockPos fPistonPos = helper.absolutePos(new BlockPos(0, 1, 4));
+        BlockPos fPowerPos = helper.absolutePos(new BlockPos(0, 2, 4));
+        BlockPos fPos1 = helper.absolutePos(new BlockPos(1, 1, 4));
+        BlockPos fPos2 = helper.absolutePos(new BlockPos(2, 1, 4));
+        level.setBlockAndUpdate(fPistonPos, Blocks.STICKY_PISTON.defaultBlockState().setValue(PistonBaseBlock.FACING, Direction.EAST));
+        level.setBlockAndUpdate(fPos1, Blocks.STONE.defaultBlockState());
+        TerrainVoxelDamage.carveSphereInBlock(
+            level, fPos1, new Vec3(fPos1.getX() + 0.5, fPos1.getY() + 0.5, fPos1.getZ() + 0.5),
+            0.28f, VoxelCarveProfile.CLEAN
+        );
+        float ratioF = TerrainVoxelDamage.getRemainingSolidRatio(level, fPos1);
+
+        // 同时通电推动两行
+        level.setBlockAndUpdate(powerPos, Blocks.REDSTONE_BLOCK.defaultBlockState());
+        level.setBlockAndUpdate(fPowerPos, Blocks.REDSTONE_BLOCK.defaultBlockState());
+
+        boolean[] retracted = {false};
+        boolean[] finalTickVerified = {false};
+
+        helper.succeedWhen(() -> {
+            if (!finalTickVerified[0]) {
+                if (level.getBlockEntity(fPos2) instanceof PistonMovingBlockEntity pmbe) {
+                    helper.assertTrue(pmbe instanceof PistonDamageCarrier carrier && carrier.voxelCarve$peekCarriedDamage() != null,
+                        "推动过渡期内 PistonMovingBlockEntity 必须携带受损快照");
+                    pmbe.finalTick();
+                    helper.assertTrue(level.getBlockState(fPos2).is(Blocks.STONE), "finalTick 后石头应立即落位");
+                    helper.assertTrue(TerrainVoxelDamage.hasDamage(level, fPos2)
+                        && Math.abs(TerrainVoxelDamage.getRemainingSolidRatio(level, fPos2) - ratioF) < 1e-4f,
+                        "finalTick 结算后必须保留微体素损伤");
+                    finalTickVerified[0] = true;
+                } else if (level.getBlockState(fPos2).is(Blocks.STONE)) {
+                    helper.assertTrue(TerrainVoxelDamage.hasDamage(level, fPos2)
+                        && Math.abs(TerrainVoxelDamage.getRemainingSolidRatio(level, fPos2) - ratioF) < 1e-4f,
+                        "石头落位后必须保留微体素损伤");
+                    finalTickVerified[0] = true;
+                }
+            }
+
+            if (!retracted[0]) {
+                helper.assertTrue(level.getBlockState(pos2).is(Blocks.STONE) && level.getBlockState(pos3).is(Blocks.DIRT),
+                    "等待粘性活塞推动落位");
+                helper.assertTrue(!TerrainVoxelDamage.hasDamage(level, pistonPos), "活塞伸出后本体损伤应被清除");
+                helper.assertTrue(!TerrainVoxelDamage.hasDamage(level, pos1), "活塞头位置不应残留损伤");
+                helper.assertTrue(TerrainVoxelDamage.hasDamage(level, pos2)
+                    && Math.abs(TerrainVoxelDamage.getRemainingSolidRatio(level, pos2) - ratioA) < 1e-4f,
+                    "推动后 pos2 应携带石头 A 的损伤比例");
+                double pushedMaxY = level.getBlockState(pos2).getCollisionShape(level, pos2, CollisionContext.empty())
+                    .max(Direction.Axis.Y);
+                helper.assertTrue(Math.abs(pushedMaxY - 0.5) < 1e-4, "推动后半格碰撞应保持 maxY=0.5，实际=" + pushedMaxY);
+                helper.assertTrue(TerrainVoxelDamage.hasDamage(level, pos3)
+                    && Math.abs(TerrainVoxelDamage.getRemainingSolidRatio(level, pos3) - ratioB) < 1e-4f,
+                    "推动后 pos3 应携带泥土 B 的损伤比例");
+
+                // 断电触发粘性活塞拉回方块 A
+                level.setBlockAndUpdate(powerPos, Blocks.AIR.defaultBlockState());
+                retracted[0] = true;
+                helper.assertTrue(false, "已触发拉回，等待结算");
+            }
+
+            helper.assertTrue(finalTickVerified[0], "等待 finalTick 行完成验证");
+            helper.assertTrue(level.getBlockState(pos1).is(Blocks.STONE) && level.getBlockState(pos2).is(Blocks.AIR),
+                "等待粘性活塞拉回落位");
+            helper.assertTrue(!TerrainVoxelDamage.hasDamage(level, pos2), "拉回后旧位置 pos2 不应残留损伤");
+            helper.assertTrue(TerrainVoxelDamage.hasDamage(level, pos1)
+                && Math.abs(TerrainVoxelDamage.getRemainingSolidRatio(level, pos1) - ratioA) < 1e-4f,
+                "拉回后 pos1 应重新持有石头 A 的损伤比例");
+            double pulledMaxY = level.getBlockState(pos1).getCollisionShape(level, pos1, CollisionContext.empty())
+                .max(Direction.Axis.Y);
+            helper.assertTrue(Math.abs(pulledMaxY - 0.5) < 1e-4, "拉回后半格碰撞应保持 maxY=0.5，实际=" + pulledMaxY);
+            helper.assertTrue(TerrainVoxelDamage.hasDamage(level, pos3)
+                && Math.abs(TerrainVoxelDamage.getRemainingSolidRatio(level, pos3) - ratioB) < 1e-4f,
+                "拉回后未移动的 pos3 仍应保持泥土 B 的损伤比例");
+        });
     }
 
     private static void clearArea(GameTestHelper helper) {
