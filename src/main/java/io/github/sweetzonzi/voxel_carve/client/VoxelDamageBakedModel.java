@@ -37,8 +37,16 @@ public final class VoxelDamageBakedModel extends BakedModelWrapper<BakedModel> {
         /** 需补绘的原本被邻块剔除的外表面位掩码（bit {@code dir.get3DDataValue()}）。 */
         public final int revealedFaceBits;
         public final int scorchLevel;
-        /** 6-bit 未受损实心邻块掩码（bit {@code dir.get3DDataValue()}），用于内壁焦黑的切向边缘羽化。 */
+        /** 6-bit 未受损实心邻块掩码（bit {@code dir.get3DDataValue()}），用于内壁与表面焦黑的切向边缘羽化。 */
         public final int cleanNeighborMask;
+        /** 6-bit 纯表面焦痕外表面掩码（邻块崩毁或爆炸核心清空后新暴露的外表面）。 */
+        public final int surfaceScorchFaceMask;
+        /** 纯表面焦痕等级（{@code 0..15}）。 */
+        public final int surfaceScorchLevel;
+        /** 邻块穿孔投影到本块补绘面上的 16 行洞口掩码（按 {@code dir.get3DDataValue()} 索引，无穿孔焦黑时为 {@code null}）。 */
+        public final int @Nullable [][] revealedHoleRows;
+        /** 对应 {@link #revealedHoleRows} 各补绘面的邻块焦黑等级（{@code 0..15}）。 */
+        public final byte @Nullable [] revealedScorchLevels;
 
         public DamageData(
             @Nullable long[] holes,
@@ -46,7 +54,11 @@ public final class VoxelDamageBakedModel extends BakedModelWrapper<BakedModel> {
             @Nullable long[] solid,
             int revealedFaceBits,
             int scorchLevel,
-            int cleanNeighborMask
+            int cleanNeighborMask,
+            int surfaceScorchFaceMask,
+            int surfaceScorchLevel,
+            int @Nullable [][] revealedHoleRows,
+            byte @Nullable [] revealedScorchLevels
         ) {
             this.holes = holes;
             this.version = version;
@@ -54,6 +66,10 @@ public final class VoxelDamageBakedModel extends BakedModelWrapper<BakedModel> {
             this.revealedFaceBits = revealedFaceBits;
             this.scorchLevel = scorchLevel;
             this.cleanNeighborMask = cleanNeighborMask;
+            this.surfaceScorchFaceMask = surfaceScorchFaceMask;
+            this.surfaceScorchLevel = surfaceScorchLevel;
+            this.revealedHoleRows = revealedHoleRows;
+            this.revealedScorchLevels = revealedScorchLevels;
         }
     }
 
@@ -77,8 +93,12 @@ public final class VoxelDamageBakedModel extends BakedModelWrapper<BakedModel> {
         if (!ClientVoxelDamage.INSTANCE.affectsSection(pos)) return base;
 
         ClientVoxelDamage.ClientBlockDamage self = ClientVoxelDamage.INSTANCE.get(pos);
+        ClientVoxelDamage.SurfaceScorch surfRaw = ClientVoxelDamage.INSTANCE.getSurfaceScorch(pos);
+        ClientVoxelDamage.SurfaceScorch surf = (surfRaw != null && surfRaw.expectedState == state) ? surfRaw : null;
         int candidateBits = ClientVoxelDamage.INSTANCE.getExposedNeighborFaceMask(pos);
         int revealedBits = 0;
+        int[][] revealedHoleRows = null;
+        byte[] revealedScorchLevels = null;
         if (candidateBits != 0) {
             BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
             int remaining = candidateBits;
@@ -89,17 +109,29 @@ public final class VoxelDamageBakedModel extends BakedModelWrapper<BakedModel> {
                 cursor.setWithOffset(pos, face);
                 if (!Block.shouldRenderFace(state, level, pos, face, cursor)) {
                     revealedBits |= (1 << dirIdx);
+                    ClientVoxelDamage.ClientBlockDamage nbDmg = ClientVoxelDamage.INSTANCE.get(cursor);
+                    if (nbDmg != null && nbDmg.scorchLevel > 0) {
+                        int[] rows = VoxelDamageMeshBuilder.extractBoundaryHoleRows(nbDmg.holes, face.getOpposite());
+                        if (rows != null) {
+                            if (revealedHoleRows == null) {
+                                revealedHoleRows = new int[6][];
+                                revealedScorchLevels = new byte[6];
+                            }
+                            revealedHoleRows[dirIdx] = rows;
+                            revealedScorchLevels[dirIdx] = (byte) nbDmg.scorchLevel;
+                        }
+                    }
                 }
             }
         }
-        if (self == null && revealedBits == 0) return base;
+        if (self == null && surf == null && revealedBits == 0) return base;
 
         int cleanNeighborMask = 0;
-        if (self != null && self.scorchLevel > 0) {
+        if ((self != null && self.scorchLevel > 0) || (surf != null && surf.scorchLevel > 0)) {
             BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
             for (int dirIdx = 0; dirIdx < BY_3D_DATA.length; dirIdx++) {
-                if ((candidateBits & (1 << dirIdx)) != 0) continue;
                 cursor.setWithOffset(pos, BY_3D_DATA[dirIdx]);
+                if (ClientVoxelDamage.INSTANCE.hasDamageOrSurfaceScorch(cursor)) continue;
                 BlockState nb = level.getBlockState(cursor);
                 if (!nb.isAir() && !nb.canBeReplaced()) {
                     cleanNeighborMask |= (1 << dirIdx);
@@ -114,7 +146,11 @@ public final class VoxelDamageBakedModel extends BakedModelWrapper<BakedModel> {
             solid,
             revealedBits,
             self != null ? self.scorchLevel : 0,
-            cleanNeighborMask
+            cleanNeighborMask,
+            surf != null ? surf.faceMask : 0,
+            surf != null ? surf.scorchLevel : 0,
+            revealedHoleRows,
+            revealedScorchLevels
         );
         return base.derive().with(DAMAGE_PROPERTY, payload).build();
     }
@@ -132,7 +168,7 @@ public final class VoxelDamageBakedModel extends BakedModelWrapper<BakedModel> {
         if (damage == null || state == null) return originals;
 
         VoxelDamageMeshBuilder.CacheKey cacheKey = null;
-        if (damage.holes != null && damage.version > 0) {
+        if (damage.holes != null && damage.version > 0 && damage.revealedHoleRows == null) {
             cacheKey = new VoxelDamageMeshBuilder.CacheKey(
                 state,
                 damage.version,
@@ -140,15 +176,21 @@ public final class VoxelDamageBakedModel extends BakedModelWrapper<BakedModel> {
                 side != null ? side.ordinal() : -1,
                 renderType,
                 damage.scorchLevel,
-                damage.cleanNeighborMask
+                damage.cleanNeighborMask,
+                damage.surfaceScorchFaceMask,
+                damage.surfaceScorchLevel
             );
             List<BakedQuad> cached = VoxelDamageMeshBuilder.getCachedQuads(cacheKey);
             if (cached != null) return cached;
         }
 
         float scorch = damage.scorchLevel / 15f;
+        float surfScorch = damage.surfaceScorchLevel / 15f;
         List<BakedQuad> built = new ArrayList<>(originals.size() + 8);
-        appendSurfaceQuads(originals, damage.holes, scorch, built);
+        appendSurfaceQuads(
+            originals, damage.holes, scorch, side, damage.surfaceScorchFaceMask, surfScorch, damage.cleanNeighborMask,
+            null, 0f, built
+        );
 
         if (side == null) {
             int revealed = damage.revealedFaceBits;
@@ -156,7 +198,13 @@ public final class VoxelDamageBakedModel extends BakedModelWrapper<BakedModel> {
                 int dirIdx = Integer.numberOfTrailingZeros(revealed);
                 revealed &= (revealed - 1);
                 Direction face = BY_3D_DATA[dirIdx];
-                appendSurfaceQuads(originalModel.getQuads(state, face, random, extraData, renderType), damage.holes, scorch, built);
+                int[] holeRows = damage.revealedHoleRows != null ? damage.revealedHoleRows[dirIdx] : null;
+                float revScorch = (damage.revealedScorchLevels != null ? (damage.revealedScorchLevels[dirIdx] & 0xFF) : 0) / 15f;
+                appendSurfaceQuads(
+                    originalModel.getQuads(state, face, random, extraData, renderType),
+                    damage.holes, scorch, face, damage.surfaceScorchFaceMask, surfScorch, damage.cleanNeighborMask,
+                    holeRows, revScorch, built
+                );
             }
             if (damage.holes != null && damage.solid != null && isPrimaryLayer(state, random, extraData, renderType)) {
                 TextureAtlasSprite sprite = originalModel.getParticleIcon(extraData);
@@ -176,14 +224,34 @@ public final class VoxelDamageBakedModel extends BakedModelWrapper<BakedModel> {
         List<BakedQuad> source,
         @Nullable long[] holes,
         float scorch,
+        @Nullable Direction faceHint,
+        int surfaceScorchFaceMask,
+        float surfScorch,
+        int cleanNeighborMask,
+        int @Nullable [] revealedHoleRows,
+        float revealedScorch,
         List<BakedQuad> out
     ) {
         if (holes == null) {
-            out.addAll(source);
+            for (BakedQuad quad : source) {
+                Direction face = faceHint != null ? faceHint : quad.getDirection();
+                boolean surfMarked = face != null && surfScorch > 0.02f
+                    && (surfaceScorchFaceMask & (1 << face.get3DDataValue())) != 0;
+                if (surfMarked) {
+                    VoxelDamageMeshBuilder.tintScorchedOuterQuad(quad, surfScorch, cleanNeighborMask, out);
+                } else if (revealedHoleRows != null && revealedScorch > 0.02f) {
+                    VoxelDamageMeshBuilder.tintRevealedThroughHoleQuad(quad, revealedHoleRows, revealedScorch, out);
+                } else {
+                    out.add(quad);
+                }
+            }
             return;
         }
         for (BakedQuad quad : source) {
-            VoxelDamageMeshBuilder.cutOuterQuad(quad, holes, out, scorch);
+            Direction face = faceHint != null ? faceHint : quad.getDirection();
+            float faceSurfScorch = (face != null && surfScorch > 0.02f
+                && (surfaceScorchFaceMask & (1 << face.get3DDataValue())) != 0) ? surfScorch : 0f;
+            VoxelDamageMeshBuilder.cutOuterQuad(quad, holes, out, scorch, faceSurfScorch, cleanNeighborMask);
         }
     }
 

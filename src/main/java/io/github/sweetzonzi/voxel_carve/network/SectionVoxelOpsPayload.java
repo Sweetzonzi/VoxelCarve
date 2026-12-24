@@ -39,7 +39,7 @@ public record SectionVoxelOpsPayload(
     /**
      * 单个 Section 级确定性微体素同步操作原语。
      */
-    public sealed interface Op permits Op.ClearBlocks, Op.Carve, Op.RecoverGrow {
+    public sealed interface Op permits Op.ClearBlocks, Op.Carve, Op.RecoverGrow, Op.SurfaceMark {
 
         /** 共用的离散几何与修剪输入。 */
         sealed interface Carve extends Op permits PerBlockSphere, ConeCarve, FieldCarve {
@@ -106,6 +106,18 @@ public record SectionVoxelOpsPayload(
          * @param steps        本次执行的向心生长步数（无符号字节解释，{@code >= 1}）
          */
         record RecoverGrow(short[] localIndices, byte steps) implements Op {}
+
+        /**
+         * 邻块崩毁或爆炸核心清空后，对新裸露实心邻块施加纯表面红热与焦黑的轻量原语（每块仅 3 字节）。
+         */
+        record SurfaceMark(
+            double originX,
+            double originY,
+            double originZ,
+            short[] localIndices,
+            byte[] faceMasks,
+            byte styleByte
+        ) implements Op {}
 
         /**
          * 同心变半径逐块球形雕刻原语（每块 4 字节：2 字节局部索引 + 2 字节量化半径）。
@@ -267,6 +279,8 @@ public record SectionVoxelOpsPayload(
                 bytes = 8 + 2 * c.localIndices.length;
             } else if (op instanceof Op.RecoverGrow r) {
                 bytes = 8 + 2 * r.localIndices.length;
+            } else if (op instanceof Op.SurfaceMark m) {
+                bytes = 36 + 3 * m.localIndices.length;
             } else {
                 Op.Carve c = (Op.Carve) op;
                 int estimate = 80 + 4 * c.localIndices().length;
@@ -292,6 +306,7 @@ public record SectionVoxelOpsPayload(
     private static final int KIND_CONE = 2;
     private static final int KIND_RECOVER_GROW = 3;
     private static final int KIND_FIELD = 4;
+    private static final int KIND_SURFACE_MARK = 5;
 
     private static void writeTarget(FriendlyByteBuf buf, Op.Carve op, int i) {
         VoxelPruneSupport support = op.supports()[i];
@@ -463,6 +478,18 @@ public record SectionVoxelOpsPayload(
                 buf.writeByte(rg.steps);
                 buf.writeVarInt(rg.localIndices.length);
                 for (short idx : rg.localIndices) buf.writeShort(idx);
+            } else if (op instanceof Op.SurfaceMark sm) {
+                buf.writeByte(KIND_SURFACE_MARK);
+                buf.writeDouble(sm.originX);
+                buf.writeDouble(sm.originY);
+                buf.writeDouble(sm.originZ);
+                buf.writeByte(sm.styleByte);
+                int n = Math.min(sm.localIndices.length, sm.faceMasks.length);
+                buf.writeVarInt(n);
+                for (int i = 0; i < n; i++) {
+                    buf.writeShort(sm.localIndices[i]);
+                    buf.writeByte(sm.faceMasks[i]);
+                }
             }
         }
     }
@@ -531,6 +558,20 @@ public record SectionVoxelOpsPayload(
                     short[] indices = new short[n];
                     for (int i = 0; i < n; i++) indices[i] = buf.readShort();
                     ops.add(new Op.RecoverGrow(indices, steps));
+                }
+                case KIND_SURFACE_MARK -> {
+                    double ox = buf.readDouble();
+                    double oy = buf.readDouble();
+                    double oz = buf.readDouble();
+                    byte styleByte = buf.readByte();
+                    int n = count(buf);
+                    short[] indices = new short[n];
+                    byte[] masks = new byte[n];
+                    for (int i = 0; i < n; i++) {
+                        indices[i] = buf.readShort();
+                        masks[i] = buf.readByte();
+                    }
+                    ops.add(new Op.SurfaceMark(ox, oy, oz, indices, masks, styleByte));
                 }
                 default -> throw new IllegalArgumentException("Unknown voxel op " + kind);
             }

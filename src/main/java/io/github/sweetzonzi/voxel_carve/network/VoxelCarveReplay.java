@@ -47,6 +47,15 @@ public final class VoxelCarveReplay {
     }
 
     /**
+     * 读取本次雕刻原语的爆心/参考原点（无向自由场未指定原点时返回 {@code null}）。
+     *
+     * @return 原点世界坐标，或 {@code null}
+     */
+    public @Nullable Vec3 origin() {
+        return effectCenter;
+    }
+
+    /**
      * 计算目标方块的确定性焦黑等级（零额外网络字节；{@link Op.FieldCarve} 带原点时按连续径向距离衰减）。
      *
      * @param pos 目标方块世界坐标
