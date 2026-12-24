@@ -28,6 +28,13 @@
 | ![Heat cooling glow showcase](docs/media/heat_cooling.gif) | ![Progressive inward recovery showcase](docs/media/progressive_recovery.gif) |
 | White-hot → orange → crimson → ember → scorched charcoal + smoke wisps | 6-neighbor bit-parallel inward growth + scorch decay + entity-safe deferral |
 
+### Hole Raycast / Slow Arrow Passthrough & `2×2×2` Half-Voxel Walkthrough
+
+| Slow Arrow Flying Through Micro-Voxel Hole to Target | Player Walking Through Half-Voxel Carved Breach |
+| :---: | :---: |
+| ![Slow arrow passthrough showcase](docs/media/arrow_passthrough.gif) | ![Half-voxel breach walkthrough showcase](docs/media/half_voxel_walkthrough.gif) |
+| Unified passthrough for vanilla arrows & third-party raycast weapons | `2×2×2` half-voxel collision sill & lintel with zero suffocation and full sky light |
+
 ## Features
 
 - **16³ Sub-Voxel Carving**: Sphere, single-block sphere, per-block variable-radius sphere shell, cylinder tunnel, and tapered cone carving with seamless cross-block 3D fractal roughness.
