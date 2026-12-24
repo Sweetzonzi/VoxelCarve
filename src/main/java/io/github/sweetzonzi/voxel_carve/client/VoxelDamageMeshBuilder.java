@@ -89,7 +89,8 @@ public final class VoxelDamageMeshBuilder {
             float x2, float y2, float z2,
             float x3, float y3, float z3,
             float faceWeight,
-            float heatFactor
+            float t0,
+            float invTau
         ) {
             ensureHeatCapacity(HEAT_STRIDE);
             int off = heatLen;
@@ -107,7 +108,8 @@ public final class VoxelDamageMeshBuilder {
             buf[off + 10] = y3;
             buf[off + 11] = z3;
             buf[off + 12] = faceWeight;
-            buf[off + 13] = heatFactor;
+            buf[off + 13] = t0;
+            buf[off + 14] = invTau;
             heatLen = off + HEAT_STRIDE;
         }
     }
@@ -671,12 +673,33 @@ public final class VoxelDamageMeshBuilder {
         int blockZ,
         @Nullable Vec3 origin
     ) {
+        return extractHeatQuads(solid, allHoles, deltaHoles, exposedOuterFaceMask, blockX, blockY, blockZ, origin, 0.8f, 4.0f);
+    }
+
+    /**
+     * 从本次新挖增量 {@code deltaHoles} 提取已合并的红热发光四边形（块局部坐标 {@code [0, 1]}），
+     * 按世界坐标到 {@code origin} 的径向距离、腔体内壁深度与块基准时间常数 {@code blockTauBase}
+     * 计算逐面片 {@code (t0, invTau)}，打包为单个紧凑原始 {@code float[]}（每面片 15 浮点）。
+     */
+    public static float @NotNull [] extractHeatQuads(
+        long @NotNull [] solid,
+        long @NotNull [] allHoles,
+        long @NotNull [] deltaHoles,
+        int exposedOuterFaceMask,
+        int blockX,
+        int blockY,
+        int blockZ,
+        @Nullable Vec3 origin,
+        float baseHeat,
+        float blockTauBase
+    ) {
+        if (baseHeat <= VoxelCarveMath.VISIBLE_TEMP_CUTOFF || blockTauBase <= 0.001f) return EMPTY_FLOAT_ARRAY;
         MeshScratch scratch = SCRATCH.get();
         scratch.heatLen = 0;
         int[] planeRowMasks = scratch.planeRowMasks;
         int maxStrip = origin != null ? MAX_GRADIENT_HEAT_STRIP : N;
 
-        // 1) 腔体内壁红热面
+        // 1) 腔体内壁红热面（按腔体深度赋予更高的辐射角系数保温倍率）
         for (Direction face : DIRECTIONS) {
             int nonEmptyPlanes = collectFaceInterfacePlanes(solid, allHoles, deltaHoles, face, planeRowMasks);
             if (nonEmptyPlanes == 0) continue;
@@ -688,12 +711,16 @@ public final class VoxelDamageMeshBuilder {
             while (nonEmptyPlanes != 0) {
                 int p = Integer.numberOfTrailingZeros(nonEmptyPlanes);
                 nonEmptyPlanes &= (nonEmptyPlanes - 1);
+                int edgeDist = Math.max(1, Math.min(p, N - p));
                 float planePos = p * INV_N + (positive ? HEAT_NORMAL_OFFSET : -HEAT_NORMAL_OFFSET);
-                emitHotStrips(axis, planePos, planeRowMasks, p << 4, faceWeight, blockX, blockY, blockZ, origin, maxStrip, scratch);
+                emitHotStrips(
+                    axis, planePos, planeRowMasks, p << 4, faceWeight, edgeDist,
+                    blockX, blockY, blockZ, origin, baseHeat, blockTauBase, maxStrip, scratch
+                );
             }
         }
 
-        // 2) 暴露外表面的 1 体素熔融孔口唇边（4-邻域位并行）
+        // 2) 暴露外表面的 1 体素熔融孔口唇边（4-邻域位并行；敞开散热，edgeDist = 0）
         if (exposedOuterFaceMask != 0) {
             int fullMask = (1 << N) - 1;
             int[] solidRows = scratch.keepRows;
@@ -737,7 +764,10 @@ public final class VoxelDamageMeshBuilder {
                 if (!anyRim) continue;
 
                 float planePos = positive ? (1f + HEAT_NORMAL_OFFSET) : -HEAT_NORMAL_OFFSET;
-                emitHotStrips(axis, planePos, rimRows, 0, 0.58f, blockX, blockY, blockZ, origin, maxStrip, scratch);
+                emitHotStrips(
+                    axis, planePos, rimRows, 0, 0.58f, 0,
+                    blockX, blockY, blockZ, origin, baseHeat, blockTauBase, maxStrip, scratch
+                );
             }
         }
 
@@ -746,7 +776,7 @@ public final class VoxelDamageMeshBuilder {
 
     /**
      * 将穿孔源块 {@code srcDelta} 触及边界 {@code srcToNb} 的 16×16 洞口投影到紧贴邻块仍为实心的朝向面上，
-     * 生成与洞口严丝合缝的红热接力面片（用于消除挖穿后背后完整方块的冷色断层）。
+     * 生成与洞口严丝合缝的红热接力面片（使用默认传热参数重载）。
      */
     public static float @NotNull [] extractProjectedFaceHeatQuads(
         long @NotNull [] neighborSolid,
@@ -758,6 +788,28 @@ public final class VoxelDamageMeshBuilder {
         int nbZ,
         @Nullable Vec3 origin
     ) {
+        return extractProjectedFaceHeatQuads(
+            neighborSolid, neighborHoles, sourceDelta, sourceToNeighbor, nbX, nbY, nbZ, origin, 0.8f, 4.0f
+        );
+    }
+
+    /**
+     * 将穿孔源块 {@code srcDelta} 触及边界 {@code srcToNb} 的 16×16 洞口投影到紧贴邻块仍为实心的朝向面上，
+     * 按传热学参数 {@code (baseHeat, blockTauBase)} 生成每面片独立冷却的红热接力面片。
+     */
+    public static float @NotNull [] extractProjectedFaceHeatQuads(
+        long @NotNull [] neighborSolid,
+        long @Nullable [] neighborHoles,
+        long @NotNull [] sourceDelta,
+        @NotNull Direction sourceToNeighbor,
+        int nbX,
+        int nbY,
+        int nbZ,
+        @Nullable Vec3 origin,
+        float baseHeat,
+        float blockTauBase
+    ) {
+        if (baseHeat <= VoxelCarveMath.VISIBLE_TEMP_CUTOFF || blockTauBase <= 0.001f) return EMPTY_FLOAT_ARRAY;
         Direction nbFace = sourceToNeighbor.getOpposite();
         Direction.Axis axis = nbFace.getAxis();
         boolean nbPositive = nbFace.getAxisDirection() == Direction.AxisDirection.POSITIVE;
@@ -785,13 +837,15 @@ public final class VoxelDamageMeshBuilder {
         if (!any) return EMPTY_FLOAT_ARRAY;
 
         float planePos = nbPositive ? (1f + HEAT_NORMAL_OFFSET) : -HEAT_NORMAL_OFFSET;
-        emitHotStrips(axis, planePos, rowMasks, 0, heatFaceWeight(nbFace), nbX, nbY, nbZ, origin, MAX_GRADIENT_HEAT_STRIP, scratch);
+        emitHotStrips(
+            axis, planePos, rowMasks, 0, heatFaceWeight(nbFace), 4,
+            nbX, nbY, nbZ, origin, baseHeat, blockTauBase, MAX_GRADIENT_HEAT_STRIP, scratch
+        );
         return scratch.heatLen == 0 ? EMPTY_FLOAT_ARRAY : Arrays.copyOf(scratch.heatBuf, scratch.heatLen);
     }
 
     /**
-     * 为因邻块崩毁或爆炸核心清空而暴露的指定外表面 {@code faceMask} 提取 1/4 格粒度的红热接力面片，
-     * 确保大块完整表面也能呈现连续的径向温度梯度与由外向内的异步冷却前沿。
+     * 为因邻块崩毁或爆炸核心清空而暴露的指定外表面 {@code faceMask} 提取 1/4 格粒度的红热接力面片（默认参数重载）。
      */
     public static float @NotNull [] extractSurfaceMarkHeatQuads(
         long @NotNull [] solid,
@@ -802,7 +856,27 @@ public final class VoxelDamageMeshBuilder {
         int blockZ,
         @Nullable Vec3 origin
     ) {
-        if (faceMask == 0) return EMPTY_FLOAT_ARRAY;
+        return extractSurfaceMarkHeatQuads(solid, holes, faceMask, blockX, blockY, blockZ, origin, 0.8f, 4.0f);
+    }
+
+    /**
+     * 为因邻块崩毁或爆炸核心清空而暴露的指定外表面 {@code faceMask} 提取 1/4 格粒度的红热接力面片，
+     * 按传热参数 {@code (baseHeat, blockTauBase)} 使大块裸露表面也能呈现面内平滑径向冷却前沿。
+     */
+    public static float @NotNull [] extractSurfaceMarkHeatQuads(
+        long @NotNull [] solid,
+        long @Nullable [] holes,
+        int faceMask,
+        int blockX,
+        int blockY,
+        int blockZ,
+        @Nullable Vec3 origin,
+        float baseHeat,
+        float blockTauBase
+    ) {
+        if (faceMask == 0 || baseHeat <= VoxelCarveMath.VISIBLE_TEMP_CUTOFF || blockTauBase <= 0.001f) {
+            return EMPTY_FLOAT_ARRAY;
+        }
         MeshScratch scratch = SCRATCH.get();
         scratch.heatLen = 0;
         int[] rowMasks = scratch.cleanRows;
@@ -827,7 +901,10 @@ public final class VoxelDamageMeshBuilder {
             }
             if (!any) continue;
             float planePos = positive ? (1f + HEAT_NORMAL_OFFSET) : -HEAT_NORMAL_OFFSET;
-            emitHotStrips(axis, planePos, rowMasks, 0, heatFaceWeight(face), blockX, blockY, blockZ, origin, MAX_GRADIENT_HEAT_STRIP, scratch);
+            emitHotStrips(
+                axis, planePos, rowMasks, 0, heatFaceWeight(face), 3,
+                blockX, blockY, blockZ, origin, baseHeat, blockTauBase, MAX_GRADIENT_HEAT_STRIP, scratch
+            );
         }
         return scratch.heatLen == 0 ? EMPTY_FLOAT_ARRAY : Arrays.copyOf(scratch.heatBuf, scratch.heatLen);
     }
@@ -1221,10 +1298,13 @@ public final class VoxelDamageMeshBuilder {
         int[] rowMasks,
         int baseOffset,
         float faceWeight,
+        int edgeDist,
         int blockX,
         int blockY,
         int blockZ,
         @Nullable Vec3 origin,
+        float baseHeat,
+        float blockTauBase,
         int maxStripLen,
         MeshScratch scratch
     ) {
@@ -1257,16 +1337,21 @@ public final class VoxelDamageMeshBuilder {
                     case Y -> { wx = blockX + uMid; wy = blockY + planePos; wz = blockZ + vMid; }
                     default -> { wx = blockX + uMid; wy = blockY + vMid; wz = blockZ + planePos; }
                 }
-                float heatFactor = VoxelCarveMath.radialHeatFactor(origin, wx, wy, wz);
+                float radialFactor = VoxelCarveMath.radialHeatFactor(origin, wx, wy, wz);
+                float t0 = Math.max(0f, Math.min(1f, baseHeat * radialFactor));
+                if (t0 <= VoxelCarveMath.VISIBLE_TEMP_CUTOFF) continue;
+                float geomFactor = VoxelCarveMath.cavityGeometryFactor(edgeDist, radialFactor);
+                float localTau = Math.max(0.25f, blockTauBase * geomFactor);
+                float invTau = 1.0f / localTau;
                 switch (axis) {
                     case X -> scratch.pushHeatQuad(
-                        planePos, v0, u0, planePos, v1, u0, planePos, v1, u1, planePos, v0, u1, faceWeight, heatFactor
+                        planePos, v0, u0, planePos, v1, u0, planePos, v1, u1, planePos, v0, u1, faceWeight, t0, invTau
                     );
                     case Y -> scratch.pushHeatQuad(
-                        u0, planePos, v0, u0, planePos, v1, u1, planePos, v1, u1, planePos, v0, faceWeight, heatFactor
+                        u0, planePos, v0, u0, planePos, v1, u1, planePos, v1, u1, planePos, v0, faceWeight, t0, invTau
                     );
                     case Z -> scratch.pushHeatQuad(
-                        u0, v0, planePos, u0, v1, planePos, u1, v1, planePos, u1, v0, planePos, faceWeight, heatFactor
+                        u0, v0, planePos, u0, v1, planePos, u1, v1, planePos, u1, v0, planePos, faceWeight, t0, invTau
                     );
                 }
             }

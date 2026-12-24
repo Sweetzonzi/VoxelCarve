@@ -543,15 +543,19 @@ class VoxelCarveCoreTest {
         assertEquals(3, renderer.activePatchCount());
         renderer.removeBlock(1, 64, 2);
         assertEquals(1, renderer.activePatchCount());
-        for (int i = 0; i < 360; i++) {
+        for (int i = 0; i < 420; i++) {
             renderer.addPatch(i, 64, 0, heatQuads, 0.8f);
         }
-        assertEquals(320, renderer.activePatchCount());
+        assertEquals(384, renderer.activePatchCount());
         renderer.clear();
         // 同块同面短窗表面接力贴片去重验证
         renderer.addSurfacePatch(2, 64, 2, 0x04, heatQuads, 0.7f);
         renderer.addSurfacePatch(2, 64, 2, 0x04, heatQuads, 0.7f);
         assertEquals(1, renderer.activePatchCount());
+        // 二次雕刻挖空旧支撑体素后，悬空红热面片应立即被裁剪清理
+        long[] allCarved = VoxelBitMath.FULL_BLOCK_MASK.clone();
+        renderer.pruneBlockQuads(2, 64, 2, allCarved);
+        assertEquals(0, renderer.activePatchCount());
         renderer.clear();
         assertEquals(0, renderer.activePatchCount());
     }
@@ -721,7 +725,7 @@ class VoxelCarveCoreTest {
     }
 
     @Test
-    void radialHeatAndAsynchronousCoolingShrinkInward() {
+    void radialHeatAndBernoulliCoolingPhysicsWork() {
         Vec3 origin = new Vec3(0.5, 0.5, 0.5);
         float nearFactor = VoxelCarveMath.radialHeatFactor(origin, 0.6, 0.5, 0.5);
         float midFactor = VoxelCarveMath.radialHeatFactor(origin, 2.3, 0.5, 0.5);
@@ -730,16 +734,36 @@ class VoxelCarveCoreTest {
         assertTrue(midFactor > farFactor, "中圈热度应高于外缘: " + midFactor + " vs " + farFactor);
         assertTrue(farFactor >= 0.22f && nearFactor <= 1.15f);
 
-        // 在 elapsedNorm = 0.72 时，低热度外缘已彻底熄灭（0），高热度坑芯仍在发光
-        float rimTempMid = VoxelHeatOverlayRenderer.localQuadTemp(0.82f, 0.42f, 0.72f);
-        float coreTempMid = VoxelHeatOverlayRenderer.localQuadTemp(0.82f, 1.05f, 0.72f);
-        assertEquals(0f, rimTempMid, 1e-6f);
-        assertTrue(coreTempMid > 0.10f, "坑芯在 0.72 时刻应仍保持余温，实际=" + coreTempMid);
-        assertEquals(0f, VoxelHeatOverlayRenderer.localQuadTemp(0.82f, 1.05f, 1.0f), 1e-6f);
+        // 材质热惯性排序：金属 > 砖石 > 木材 > 泥土
+        float metalMat = VoxelCarveMath.materialThermalFactor(Blocks.IRON_BLOCK.defaultBlockState());
+        float stoneMat = VoxelCarveMath.materialThermalFactor(Blocks.STONE_BRICKS.defaultBlockState());
+        float woodMat = VoxelCarveMath.materialThermalFactor(Blocks.OAK_PLANKS.defaultBlockState());
+        float dirtMat = VoxelCarveMath.materialThermalFactor(Blocks.DIRT.defaultBlockState());
+        assertTrue(metalMat > stoneMat && stoneMat > woodMat && woodMat > dirtMat);
+
+        // 特征尺度排序：大弹坑 > 机炮 > 轻武器小孔；腔体深度排序：深腔 > 外唇边
+        assertTrue(VoxelCarveMath.scaleThermalFactor(2.8f) > VoxelCarveMath.scaleThermalFactor(0.4f));
+        assertTrue(VoxelCarveMath.scaleThermalFactor(0.4f) > VoxelCarveMath.scaleThermalFactor(0.08f));
+        assertTrue(VoxelCarveMath.cavityGeometryFactor(6, 1.0f) > VoxelCarveMath.cavityGeometryFactor(0, 1.0f));
+
+        // Bernoulli 解析解验证：T(0)=T0、高温 T⁴ 初始骤降快于低温余烬拖尾、精确寿命截断
+        float invTau = 1.0f / 5.0f;
+        assertEquals(0.90f, VoxelHeatOverlayRenderer.coolingTemp(0.90f, invTau, 0f), 1e-5f);
+        float dropEarly = 0.90f - VoxelHeatOverlayRenderer.coolingTemp(0.90f, invTau, 1.5f);
+        float tMid = VoxelHeatOverlayRenderer.coolingTemp(0.90f, invTau, 6.0f);
+        float dropLate = tMid - VoxelHeatOverlayRenderer.coolingTemp(0.90f, invTau, 7.5f);
+        assertTrue(dropEarly > dropLate * 3.0f, "高温辐射段降温应远快于低温余烬段: " + dropEarly + " vs " + dropLate);
+
+        // 低热度小时间常数外缘先熄灭，高热度大时间常数金属/坑芯仍留余烬
+        float rimLife = VoxelCarveMath.maxVisibleCoolingSeconds(0.42f, 1.0f / 2.4f);
+        float coreLife = VoxelCarveMath.maxVisibleCoolingSeconds(0.88f, 1.0f / 6.5f);
+        assertTrue(coreLife > rimLife * 2.0f, "坑芯可见寿命应明显长于外缘: " + coreLife + " vs " + rimLife);
+        assertEquals(0f, VoxelHeatOverlayRenderer.coolingTemp(0.42f, 1.0f / 2.4f, rimLife + 0.05f), 1e-6f);
+        assertTrue(VoxelHeatOverlayRenderer.coolingTemp(0.88f, 1.0f / 6.5f, rimLife + 0.05f) > 0.12f);
     }
 
     @Test
-    void projectedAndSurfaceMarkHeatQuadsProduce14FloatEntries() {
+    void projectedAndSurfaceMarkHeatQuadsProduce15FloatEntriesAndPruneCleanly() {
         long[] srcDelta = new long[VoxelBitMath.WORD_COUNT];
         for (int y = 4; y < 12; y++) {
             for (int z = 4; z < 12; z++) {
@@ -748,20 +772,32 @@ class VoxelCarveCoreTest {
         }
         Vec3 origin = new Vec3(0.5, 0.5, 0.5);
         float[] proj = VoxelDamageMeshBuilder.extractProjectedFaceHeatQuads(
-            VoxelBitMath.FULL_BLOCK_MASK, null, srcDelta, Direction.EAST, 1, 0, 0, origin
+            VoxelBitMath.FULL_BLOCK_MASK, null, srcDelta, Direction.EAST, 1, 0, 0, origin, 0.82f, 4.5f
         );
         assertTrue(proj.length >= VoxelHeatOverlayRenderer.FLOATS_PER_QUAD);
         assertEquals(0, proj.length % VoxelHeatOverlayRenderer.FLOATS_PER_QUAD);
 
         float[] surf = VoxelDamageMeshBuilder.extractSurfaceMarkHeatQuads(
-            VoxelBitMath.FULL_BLOCK_MASK, null, 1 << Direction.UP.get3DDataValue(), 0, -1, 0, origin
+            VoxelBitMath.FULL_BLOCK_MASK, null, 1 << Direction.UP.get3DDataValue(), 0, -1, 0, origin, 0.82f, 4.5f
         );
-        // 1/4 格细分下完整一面应拆成 4x4 = 16 个面片以支持面内平滑径向冷却
+        // 1/4 格细分下完整一面应拆成 4x4 = 16 个面片，每片带独立 (t0, invTau)
         assertEquals(16 * VoxelHeatOverlayRenderer.FLOATS_PER_QUAD, surf.length);
         for (int off = 0; off < surf.length; off += VoxelHeatOverlayRenderer.FLOATS_PER_QUAD) {
-            float hf = surf[off + 13];
-            assertTrue(hf >= 0.22f && hf <= 1.15f, "heatFactor 越界: " + hf);
+            float t0 = surf[off + 13];
+            float invTau = surf[off + 14];
+            assertTrue(t0 > VoxelCarveMath.VISIBLE_TEMP_CUTOFF && t0 <= 1.0f, "t0 越界: " + t0);
+            assertTrue(invTau > 0.05f && invTau < 4.0f, "invTau 越界: " + invTau);
         }
+
+        // 部分挖空该大面的一角时，仅裁剪被挖空的小块，其余小块保留
+        VoxelHeatOverlayRenderer renderer = VoxelHeatOverlayRenderer.INSTANCE;
+        renderer.clear();
+        renderer.addSurfacePatch(0, -1, 0, 1 << Direction.UP.get3DDataValue(), surf, 0.82f);
+        long[] partialHole = new long[VoxelBitMath.WORD_COUNT];
+        VoxelBitMath.setBit(partialHole, 1, 15, 1); // 落在 (u=0..3, v=0..3) 第一个小块背后
+        renderer.pruneBlockQuads(0, -1, 0, partialHole);
+        assertEquals(1, renderer.activePatchCount());
+        renderer.clear();
     }
 
     private static void clearBit(long[] mask, int idx) {

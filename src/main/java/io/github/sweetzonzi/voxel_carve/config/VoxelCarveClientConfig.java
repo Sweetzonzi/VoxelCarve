@@ -18,6 +18,14 @@ public final class VoxelCarveClientConfig {
      */
     public static final ModConfigSpec.IntValue CLIENT_REBUILD_INTERVAL;
 
+    /**
+     * 红热余温表面的基准对流/导热冷却时间常数 {@code τ₀}（单位：秒，范围 {@code [0.0, 60.0]}，默认 {@code 4.0}）。
+     * <p>
+     * 实际单面冷却时间常数按 {@code τ = τ₀ · f_mat · f_scale · f_geom} 结合材质热惯性、破口尺度与腔体封闭度
+     * 动态缩放，并按热辐射 + 牛顿冷却解析解演化；设为 {@code 0.0} 可直接关闭客户端红热叠画。
+     */
+    public static final ModConfigSpec.DoubleValue HEAT_COOLING_TIME_CONSTANT;
+
     static {
         ModConfigSpec.Builder builder = new ModConfigSpec.Builder();
         builder.comment("Client rendering settings for VoxelCarve")
@@ -26,6 +34,10 @@ public final class VoxelCarveClientConfig {
         CLIENT_REBUILD_INTERVAL = builder
             .comment("Minimum ticks between client chunk section rebuilds when receiving voxel damage updates (default: 2)")
             .defineInRange("clientRebuildIntervalTicks", 2, 1, 20);
+
+        HEAT_COOLING_TIME_CONSTANT = builder
+            .comment("Reference heat-transfer cooling time constant tau0 in seconds for red-hot carved surfaces (default: 4.0; 0.0 disables heat glow)")
+            .defineInRange("heatCoolingTimeConstantSeconds", 4.0, 0.0, 60.0);
 
         builder.pop();
         SPEC = builder.build();

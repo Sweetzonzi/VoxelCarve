@@ -25,6 +25,7 @@ public final class VoxelDamageSettings {
      * @param clientRebuildIntervalTicks  客户端网格重烘节流间隔刻数
      * @param halfVoxelCollisionThreshold 2×2×2 半格象限剩余实心比例低于该值时清空对应碰撞象限（{@code <= 0} 表示禁用碰撞变形）
      * @param useBlockWhitelist           是否启用方块白名单模式（{@code true} 时仅 {@code #voxel_carve:carvable} 允许雕刻）
+     * @param heatCoolingTimeConstantSeconds 红热余温基准冷却时间常数 {@code τ₀}（秒，{@code <= 0} 表示关闭红热叠画）
      */
     public record Snapshot(
         boolean enabled,
@@ -35,8 +36,30 @@ public final class VoxelDamageSettings {
         int maxDamagedBlocksPerChunk,
         int clientRebuildIntervalTicks,
         float halfVoxelCollisionThreshold,
-        boolean useBlockWhitelist
+        boolean useBlockWhitelist,
+        float heatCoolingTimeConstantSeconds
     ) {
+        /**
+         * 构造默认红热时间常数（{@code 4.0s}）的配置快照（兼容 1.1.0 早期签名）。
+         */
+        public Snapshot(
+            boolean enabled,
+            float collapseRemainingRatio,
+            boolean dropItemsOnCollapse,
+            int recoveryDelayTicks,
+            int recoveryStepTicks,
+            int maxDamagedBlocksPerChunk,
+            int clientRebuildIntervalTicks,
+            float halfVoxelCollisionThreshold,
+            boolean useBlockWhitelist
+        ) {
+            this(
+                enabled, collapseRemainingRatio, dropItemsOnCollapse,
+                recoveryDelayTicks, recoveryStepTicks, maxDamagedBlocksPerChunk,
+                clientRebuildIntervalTicks, halfVoxelCollisionThreshold, useBlockWhitelist, 4.0f
+            );
+        }
+
         /**
          * 构造默认黑名单模式（{@code useBlockWhitelist = false}）的配置快照（兼容 1.0.0 签名）。
          */
@@ -53,12 +76,12 @@ public final class VoxelDamageSettings {
             this(
                 enabled, collapseRemainingRatio, dropItemsOnCollapse,
                 recoveryDelayTicks, recoveryStepTicks, maxDamagedBlocksPerChunk,
-                clientRebuildIntervalTicks, halfVoxelCollisionThreshold, false
+                clientRebuildIntervalTicks, halfVoxelCollisionThreshold, false, 4.0f
             );
         }
 
         /** 未加载配置文件（例如纯 JVM 单元测试环境）时的默认策略快照。 */
-        public static final Snapshot DEFAULTS = new Snapshot(true, 0.12f, false, 600, 20, 512, 2, 0.20f, false);
+        public static final Snapshot DEFAULTS = new Snapshot(true, 0.12f, false, 600, 20, 512, 2, 0.20f, false, 4.0f);
     }
 
     private static volatile @Nullable Snapshot testOverride = null;
@@ -97,7 +120,8 @@ public final class VoxelDamageSettings {
             serverLoaded ? VoxelCarveServerConfig.MAX_BLOCKS_PER_CHUNK.get() : Snapshot.DEFAULTS.maxDamagedBlocksPerChunk(),
             clientLoaded ? VoxelCarveClientConfig.CLIENT_REBUILD_INTERVAL.get() : Snapshot.DEFAULTS.clientRebuildIntervalTicks(),
             serverLoaded ? VoxelCarveServerConfig.HALF_COLLISION_THRESHOLD.get().floatValue() : Snapshot.DEFAULTS.halfVoxelCollisionThreshold(),
-            serverLoaded ? VoxelCarveServerConfig.USE_BLOCK_WHITELIST.get() : Snapshot.DEFAULTS.useBlockWhitelist()
+            serverLoaded ? VoxelCarveServerConfig.USE_BLOCK_WHITELIST.get() : Snapshot.DEFAULTS.useBlockWhitelist(),
+            clientLoaded ? VoxelCarveClientConfig.HEAT_COOLING_TIME_CONSTANT.get().floatValue() : Snapshot.DEFAULTS.heatCoolingTimeConstantSeconds()
         );
     }
 
@@ -163,4 +187,11 @@ public final class VoxelDamageSettings {
      * @return {@code true} 表示仅白名单方块可雕刻；{@code false} 表示黑名单模式
      */
     public static boolean useBlockWhitelist() { return current().useBlockWhitelist(); }
+
+    /**
+     * 返回客户端红热余温表面的基准冷却时间常数 {@code τ₀}（单位：秒，{@code <= 0} 表示禁用红热叠画）。
+     *
+     * @return 基准冷却时间常数（秒）
+     */
+    public static float heatCoolingTimeConstantSeconds() { return current().heatCoolingTimeConstantSeconds(); }
 }

@@ -297,12 +297,12 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
 
             if (entry.trimmedMask().length == 0) {
                 clearSurfaceScorch(secLong, localIdx, mutablePos);
+                VoxelHeatOverlayRenderer.INSTANCE.removeBlock(mutablePos);
                 ConcurrentHashMap<Integer, ClientBlockDamage> secMap = sections.get(secLong);
                 ClientBlockDamage removed = secMap != null ? secMap.remove(localIdx) : null;
                 if (removed != null) {
                     adjustAffectedSections(mutablePos, -1);
                     if (secMap.isEmpty()) sections.remove(secLong, secMap);
-                    VoxelHeatOverlayRenderer.INSTANCE.removeBlock(mutablePos);
                     markSectionDirtyForRebuild(secLong, mutablePos);
                     if (removed.effectiveHalfMask >= 0) {
                         level.getLightEngine().checkBlock(mutablePos.immutable());
@@ -367,10 +367,10 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
                         baseZ + ((localIdx >>> 8) & 15)
                     );
                     clearSurfaceScorch(secLong, localIdx, mutablePos);
+                    VoxelHeatOverlayRenderer.INSTANCE.removeBlock(mutablePos);
                     ClientBlockDamage removed = secMap != null ? secMap.remove(localIdx) : null;
                     if (removed != null) {
                         adjustAffectedSections(mutablePos, -1);
-                        VoxelHeatOverlayRenderer.INSTANCE.removeBlock(mutablePos);
                         markSectionDirtyForRebuild(secLong, mutablePos);
                         if (removed.effectiveHalfMask >= 0) {
                             level.getLightEngine().checkBlock(mutablePos.immutable());
@@ -386,7 +386,24 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
                 Vec3 origin = new Vec3(sm.originX(), sm.originY(), sm.originZ());
                 int baseScorch = VoxelCarveProfile.unpackScorchLevel(sm.styleByte());
                 float heat = VoxelCarveProfile.unpackHeat(sm.styleByte());
+                float baseTau = VoxelDamageSettings.heatCoolingTimeConstantSeconds();
                 int n = Math.min(sm.localIndices().length, sm.faceMasks().length);
+                float featureRadius = 1.4f;
+                if (heat > 0.03f && baseTau > 0.001f && n > 0) {
+                    double maxD2 = 0.0;
+                    for (int i = 0; i < n; i++) {
+                        int idx = sm.localIndices()[i] & 0xFFF;
+                        double cx = baseX + (idx & 15) + 0.5 - origin.x;
+                        double cy = baseY + ((idx >>> 4) & 15) + 0.5 - origin.y;
+                        double cz = baseZ + ((idx >>> 8) & 15) + 0.5 - origin.z;
+                        double d2 = cx * cx + cy * cy + cz * cz;
+                        if (d2 > maxD2) maxD2 = d2;
+                    }
+                    if (maxD2 > 0.0) {
+                        featureRadius = (float) Math.max(0.8, Math.min(6.0, Math.sqrt(maxD2)));
+                    }
+                }
+                float scaleFactor = VoxelCarveMath.scaleThermalFactor(featureRadius);
                 for (int i = 0; i < n; i++) {
                     int localIdx = sm.localIndices()[i] & 0xFFF;
                     int faceMask = sm.faceMasks()[i] & 0x3F;
@@ -406,10 +423,11 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
                             applyClientSurfaceScorch(secLong, localIdx, mutablePos, faceMask, blockScorch, state);
                         }
                     }
-                    if (heat > 0.03f) {
+                    if (heat > 0.03f && baseTau > 0.001f) {
                         ClientBlockDamage selfDmg = get(mutablePos);
+                        float blockTau = baseTau * VoxelCarveMath.materialThermalFactor(state) * scaleFactor;
                         float[] quadData = VoxelDamageMeshBuilder.extractSurfaceMarkHeatQuads(
-                            solidEntry.mask, selfDmg != null ? selfDmg.holes : null, faceMask, bx, by, bz, origin
+                            solidEntry.mask, selfDmg != null ? selfDmg.holes : null, faceMask, bx, by, bz, origin, heat, blockTau
                         );
                         if (quadData.length >= VoxelHeatOverlayRenderer.FLOATS_PER_QUAD) {
                             VoxelHeatOverlayRenderer.INSTANCE.addSurfacePatch(bx, by, bz, faceMask, quadData, heat);
@@ -419,9 +437,12 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
             } else if (op instanceof SectionVoxelOpsPayload.Op.Carve s) {
                 VoxelCarveReplay replay = new VoxelCarveReplay(s);
                 float heat = VoxelCarveProfile.unpackHeat(s.styleByte());
+                float baseTau = VoxelDamageSettings.heatCoolingTimeConstantSeconds();
+                boolean emitHeat = heat > 0.03f && baseTau > 0.001f;
                 int n = s.localIndices().length;
-                int[] heatLocalIndices = heat > 0.03f ? new int[n] : null;
-                long[][] heatDeltas = heat > 0.03f ? new long[n][] : null;
+                int[] heatLocalIndices = emitHeat ? new int[n] : null;
+                long[][] heatDeltas = emitHeat ? new long[n][] : null;
+                float[] heatRadii = emitHeat ? new float[n] : null;
                 int heatCount = 0;
                 int batchCarved = 0, bestCarved = 0;
                 BlockState bestState = null;
@@ -448,6 +469,7 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
                     if (heatLocalIndices != null) {
                         heatLocalIndices[heatCount] = localIdx;
                         heatDeltas[heatCount] = delta;
+                        heatRadii[heatCount] = replay.featureRadius(i);
                         heatCount++;
                     }
 
@@ -466,7 +488,10 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
                     }
                 }
                 if (heatCount > 0) {
-                    emitHeatPatches(level, secLong, baseX, baseY, baseZ, heatLocalIndices, heatDeltas, heatCount, heat, replay.origin(), mutablePos);
+                    emitHeatPatches(
+                        level, secLong, baseX, baseY, baseZ,
+                        heatLocalIndices, heatDeltas, heatRadii, heatCount, heat, baseTau, replay.origin(), mutablePos
+                    );
                 }
                 if (bestState != null && batchCarved > 0) {
                     playCarveSound(mc, level, bestState, bestX, bestY, bestZ, batchCarved);
@@ -594,8 +619,8 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
 
     private void emitHeatPatches(
         Level level, long secLong, int baseX, int baseY, int baseZ,
-        int[] localIndices, long[][] deltas, int count, float heat, @Nullable Vec3 origin,
-        BlockPos.MutableBlockPos mutablePos
+        int[] localIndices, long[][] deltas, float[] featureRadii, int count, float heat, float baseTau,
+        @Nullable Vec3 origin, BlockPos.MutableBlockPos mutablePos
     ) {
         ConcurrentHashMap<Integer, ClientBlockDamage> secMap = sections.get(secLong);
         if (secMap == null) return;
@@ -613,6 +638,8 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
             VoxelSolidMaskCache.Entry solidEntry = VoxelSolidMaskCache.get(state);
             if (solidEntry.solidCount <= 0) continue;
 
+            float scaleFactor = VoxelCarveMath.scaleThermalFactor(featureRadii[i]);
+            float blockTau = baseTau * VoxelCarveMath.materialThermalFactor(state) * scaleFactor;
             int exposedMask = 0;
             for (Direction dir : DIRECTIONS) {
                 int nx = bx + dir.getStepX();
@@ -628,8 +655,9 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
                 if (!nState.isAir() && !LevelVoxelDamageManager.isColdSurfaceBlock(nState)) {
                     VoxelSolidMaskCache.Entry nSolid = VoxelSolidMaskCache.get(nState);
                     if (nSolid.solidCount > 0) {
+                        float nbTau = baseTau * VoxelCarveMath.materialThermalFactor(nState) * scaleFactor;
                         float[] projQuads = VoxelDamageMeshBuilder.extractProjectedFaceHeatQuads(
-                            nSolid.mask, nDmg != null ? nDmg.holes : null, deltas[i], dir, nx, ny, nz, origin
+                            nSolid.mask, nDmg != null ? nDmg.holes : null, deltas[i], dir, nx, ny, nz, origin, heat, nbTau
                         );
                         if (projQuads.length >= VoxelHeatOverlayRenderer.FLOATS_PER_QUAD) {
                             VoxelHeatOverlayRenderer.INSTANCE.addProjectedPatch(
@@ -640,7 +668,7 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
                 }
             }
             float[] quadData = VoxelDamageMeshBuilder.extractHeatQuads(
-                solidEntry.mask, dmg.holes, deltas[i], exposedMask, bx, by, bz, origin
+                solidEntry.mask, dmg.holes, deltas[i], exposedMask, bx, by, bz, origin, heat, blockTau
             );
             if (quadData.length >= VoxelHeatOverlayRenderer.FLOATS_PER_QUAD) {
                 VoxelHeatOverlayRenderer.INSTANCE.addPatch(bx, by, bz, quadData, heat);
@@ -678,8 +706,9 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
 
     private void tickSurfaceScorchFade() {
         if (surfaceScorches.isEmpty() || (tickCounter % 10) != 0) return;
+        Level level = Minecraft.getInstance().level;
+        if (level == null) return;
         int delay = VoxelDamageSettings.recoveryDelayTicks();
-        if (delay <= 0) return;
         int stepTicks = VoxelDamageSettings.recoveryStepTicks();
         BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
         for (Map.Entry<Long, ConcurrentHashMap<Integer, SurfaceScorch>> secEntry : surfaceScorches.entrySet()) {
@@ -689,9 +718,16 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
             int baseX = secPos.minBlockX(), baseY = secPos.minBlockY(), baseZ = secPos.minBlockZ();
             for (Map.Entry<Integer, SurfaceScorch> entry : secMap.entrySet()) {
                 SurfaceScorch ss = entry.getValue();
-                if (ss.nextFadeTick == Integer.MAX_VALUE || tickCounter < ss.nextFadeTick) continue;
                 int localIdx = entry.getKey();
                 cursor.set(baseX + (localIdx & 15), baseY + ((localIdx >>> 4) & 15), baseZ + ((localIdx >>> 8) & 15));
+                if (level.getBlockState(cursor) != ss.expectedState) {
+                    if (secMap.remove(localIdx, ss)) {
+                        addSectionCount(secLong, -1);
+                        markSectionDirtyForRebuild(secLong, cursor);
+                    }
+                    continue;
+                }
+                if (delay <= 0 || ss.nextFadeTick == Integer.MAX_VALUE || tickCounter < ss.nextFadeTick) continue;
                 if (stepTicks <= 0 || ss.scorchLevel <= 1) {
                     if (secMap.remove(localIdx, ss)) {
                         addSectionCount(secLong, -1);
@@ -739,6 +775,7 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
         for (int w = 0; w < VoxelBitMath.WORD_COUNT; w++) {
             merged[w] |= delta[w];
         }
+        VoxelHeatOverlayRenderer.INSTANCE.pruneBlockQuads(pos.getX(), pos.getY(), pos.getZ(), merged);
         int mergedScorch = Math.max(existing != null ? existing.scorchLevel : 0, Math.max(0, Math.min(15, scorchLevel)));
         int effectiveHalf = VoxelHalfCollision.computeEffectiveHalfMask(solidEntry, merged, halfThreshold);
         ConcurrentHashMap<Integer, ClientBlockDamage> secMap =

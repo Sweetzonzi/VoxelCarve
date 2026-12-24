@@ -16,6 +16,7 @@ public final class VoxelCarveReplay {
     private final Vec3 start;
     private final Vec3 end;
     private final @Nullable Vec3 effectCenter;
+    private final float fieldFeatureRadius;
 
     /**
      * Cache per-operation parameters outside the block loop.
@@ -28,13 +29,41 @@ public final class VoxelCarveReplay {
             start = new Vec3(cone.startX(), cone.startY(), cone.startZ());
             end = new Vec3(cone.endX(), cone.endY(), cone.endZ());
             effectCenter = start.lerp(end, 0.5);
+            fieldFeatureRadius = Math.max(cone.startRadius(), cone.endRadius());
         } else if (op instanceof Op.PerBlockSphere sphere) {
             start = end = new Vec3(sphere.originX(), sphere.originY(), sphere.originZ());
             effectCenter = start;
+            fieldFeatureRadius = 1.0f;
         } else {
             start = end = Vec3.ZERO;
-            effectCenter = ((Op.FieldCarve) op).field().origin();
+            Op.FieldCarve fc = (Op.FieldCarve) op;
+            effectCenter = fc.field().origin();
+            float maxR = 1.6f;
+            if (effectCenter != null) {
+                double maxDistSq = 0.0;
+                for (BlockPos p : fc.field().targets()) {
+                    double d2 = p.distToCenterSqr(effectCenter.x, effectCenter.y, effectCenter.z);
+                    if (d2 > maxDistSq) maxDistSq = d2;
+                }
+                if (maxDistSq > 0.0) {
+                    maxR = (float) Math.max(0.6, Math.min(6.0, Math.sqrt(maxDistSq)));
+                }
+            }
+            fieldFeatureRadius = maxR;
         }
+    }
+
+    /**
+     * 读取本次雕刻原语对第 {@code index} 个目标块的特征尺度半径（米），供传热冷却尺度系数 {@code f_scale} 使用。
+     *
+     * @param index 目标块在原语数组中的下标
+     * @return 特征半径（米）
+     */
+    public float featureRadius(int index) {
+        if (op instanceof Op.PerBlockSphere sphere && index >= 0 && index < sphere.quantizedRadii().length) {
+            return VoxelBitMath.dequantizeRadius(sphere.quantizedRadii()[index]);
+        }
+        return fieldFeatureRadius;
     }
 
     /**
