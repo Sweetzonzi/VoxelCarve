@@ -24,6 +24,8 @@ import it.unimi.dsi.fastutil.objects.ObjectIterator;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.SectionPos;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.tags.BlockTags;
@@ -31,18 +33,27 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.EmptyBlockGetter;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.ConcretePowderBlock;
+import net.minecraft.world.level.block.CoralBlock;
+import net.minecraft.world.level.block.NyliumBlock;
 import net.minecraft.world.level.block.RenderShape;
+import net.minecraft.world.level.block.SpreadingSnowyDirtBlock;
+import net.minecraft.world.level.block.WeatheringCopper;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import net.neoforged.neoforge.attachment.AttachmentType;
+import net.neoforged.neoforge.common.DataMapHooks;
 import net.neoforged.neoforge.network.PacketDistributor;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
@@ -269,7 +280,9 @@ public final class LevelVoxelDamageManager {
     }
 
     /**
-     * {@code ServerLevelVoxelDamageMixin.onBlockStateChange} 钩子入口：当方块状态发生变化时清除残留微体素损伤。
+     * {@code ServerLevelVoxelDamageMixin.onBlockStateChange} 钩子入口：当方块状态发生变化时，
+     * 兼容的原位自然演替（如草/菌丝蔓延与退化、积雪、树叶距离、红石矿点亮、铜氧化等）保留现有微体素损伤；
+     * 其余异质替换、几何改变或变为不可雕刻方块时清除残留损伤。
      * <p>
      * 线程安全保护：仅在存在受损方块且处于服务端主线程时执行，严禁在世界生成工作线程
      * （{@code WorldGenRegion.setBlock}）中回派主线程查区块，避免 ABBA 死锁。
@@ -290,7 +303,105 @@ public final class LevelVoxelDamageManager {
         if (mgr == null) return;
         // 严禁在世界生成工作线程（WorldGenRegion.setBlock）中回派主线程查区块，避免 ABBA 死锁
         if (!mgr.hasAnyDamagedBlocks() || !level.getServer().isSameThread()) return;
-        mgr.clearBlock(pos);
+        mgr.handleBlockStateChanged(pos, oldState, newState);
+    }
+
+    /**
+     * 判断两次方块状态变更是否属于兼容的原位演替（实心几何完全一致且语义同体），
+     * 允许原地保留微体素损伤而无需额外重算碰撞、计数或下发网络包。
+     * <p>
+     * 覆盖范围：同方块属性变更（如 {@code snowy} / {@code lit} / 树叶 {@code distance}）、
+     * 草/菌丝/泥土表层演替、下界菌岩/下界岩演替、同基块铜氧化与打蜡/除蜡、
+     * 珊瑚块枯死、混凝土粉末固化、海绵干湿切换以及幽匿蔓延。
+     *
+     * @param oldState 变更前状态
+     * @param newState 变更后状态
+     * @return 若可安全原地保留微体素损伤则返回 {@code true}
+     */
+    public static boolean isCompatibleStateTransition(@NotNull BlockState oldState, @NotNull BlockState newState) {
+        if (oldState == newState) return true;
+        if (newState.isAir() || newState.hasBlockEntity() || newState.getRenderShape() != RenderShape.MODEL) {
+            return false;
+        }
+        VoxelSolidMaskCache.Entry oldSolid = VoxelSolidMaskCache.get(oldState);
+        VoxelSolidMaskCache.Entry newSolid = VoxelSolidMaskCache.get(newState);
+        if (newSolid.solidCount <= 0) return false;
+        if (oldSolid != newSolid && !Arrays.equals(oldSolid.mask, newSolid.mask)) {
+            return false;
+        }
+
+        Block oldBlock = oldState.getBlock();
+        Block newBlock = newState.getBlock();
+        if (oldBlock == newBlock) return true;
+        if (isSoilSurfaceVariant(oldState) && isSoilSurfaceVariant(newState)) return true;
+        if (isNetherSoilVariant(oldBlock) && isNetherSoilVariant(newBlock)) return true;
+        if (isSameCopperFamily(oldBlock, newBlock)) return true;
+        if (isCoralDeathTransition(oldBlock, newBlock)) return true;
+        if (isConcreteSolidifyTransition(oldBlock, newBlock)) return true;
+        if ((oldBlock == Blocks.SPONGE && newBlock == Blocks.WET_SPONGE)
+            || (oldBlock == Blocks.WET_SPONGE && newBlock == Blocks.SPONGE)) {
+            return true;
+        }
+        if (newBlock == Blocks.SCULK && isSculkConvertible(oldState)) return true;
+        return false;
+    }
+
+    static boolean shouldPreserveDamageOnStateChange(
+        @NotNull ServerLevel level,
+        @NotNull BlockPos pos,
+        @NotNull BlockState oldState,
+        @NotNull BlockState newState
+    ) {
+        if (!isBlockCarvable(level, pos, newState)) return false;
+        return isCompatibleStateTransition(oldState, newState);
+    }
+
+    private static boolean isSoilSurfaceVariant(BlockState state) {
+        Block block = state.getBlock();
+        return block instanceof SpreadingSnowyDirtBlock
+            || block == Blocks.DIRT
+            || block == Blocks.COARSE_DIRT
+            || block == Blocks.ROOTED_DIRT
+            || block == Blocks.PODZOL
+            || block == Blocks.MOSS_BLOCK
+            || state.is(BlockTags.DIRT);
+    }
+
+    private static boolean isNetherSoilVariant(Block block) {
+        return block instanceof NyliumBlock || block == Blocks.NETHERRACK;
+    }
+
+    private static boolean isSameCopperFamily(Block oldBlock, Block newBlock) {
+        Block oldUnwaxed = DataMapHooks.getBlockUnwaxed(oldBlock);
+        if (oldUnwaxed == null) oldUnwaxed = oldBlock;
+        Block newUnwaxed = DataMapHooks.getBlockUnwaxed(newBlock);
+        if (newUnwaxed == null) newUnwaxed = newBlock;
+        return WeatheringCopper.getFirst(oldUnwaxed) == WeatheringCopper.getFirst(newUnwaxed);
+    }
+
+    private static boolean isCoralDeathTransition(Block oldBlock, Block newBlock) {
+        if (!(oldBlock instanceof CoralBlock)) return false;
+        ResourceLocation oldKey = BuiltInRegistries.BLOCK.getKey(oldBlock);
+        ResourceLocation newKey = BuiltInRegistries.BLOCK.getKey(newBlock);
+        return oldKey.getNamespace().equals(newKey.getNamespace())
+            && newKey.getPath().equals("dead_" + oldKey.getPath());
+    }
+
+    private static boolean isConcreteSolidifyTransition(Block oldBlock, Block newBlock) {
+        if (!(oldBlock instanceof ConcretePowderBlock)) return false;
+        ResourceLocation oldKey = BuiltInRegistries.BLOCK.getKey(oldBlock);
+        ResourceLocation newKey = BuiltInRegistries.BLOCK.getKey(newBlock);
+        return oldKey.getNamespace().equals(newKey.getNamespace())
+            && oldKey.getPath().equals(newKey.getPath() + "_powder");
+    }
+
+    private static boolean isSculkConvertible(BlockState oldState) {
+        Block oldBlock = oldState.getBlock();
+        return oldBlock == Blocks.STONE
+            || oldBlock == Blocks.DEEPSLATE
+            || oldBlock == Blocks.DIRT
+            || oldBlock == Blocks.GRASS_BLOCK
+            || oldState.is(BlockTags.SCULK_REPLACEABLE);
     }
 
     /**
@@ -882,6 +993,128 @@ public final class LevelVoxelDamageManager {
         }
         return new VoxelFieldResult(new VoxelCarveResult(affected, carved + prune.extraPruned,
             collapsed + prune.extraCollapsed), handled);
+    }
+
+    /**
+     * 拍摄指定方块当前微体素损伤的独立快照（用于活塞推动搬运；仅主线程调用）。
+     *
+     * @param pos 源方块坐标
+     * @return 独立的损伤快照；未受损或为空位图时返回 {@code null}
+     */
+    public @Nullable BlockVoxelDamage snapshotBlockDamage(@NotNull BlockPos pos) {
+        BlockVoxelDamage existing = getDamage(pos);
+        if (existing == null || existing.isEmpty()) return null;
+        return new BlockVoxelDamage(
+            existing.copyMask(),
+            existing.carvedSolidCount,
+            1,
+            existing.recoverAtGameTime,
+            VoxelHalfCollision.UNCHANGED,
+            existing.scorchLevel
+        );
+    }
+
+    /**
+     * 将随活塞移动的微体素损伤快照还原到目标坐标（仅主线程调用）。
+     * <p>
+     * 会按落位后目标方块的实际实心掩码裁剪并重算 {@code carvedSolidCount}、坍塌阈值与半格碰撞掩码，
+     * 随后通过 {@link #markDirtyBlock} 向客户端同步完整位图。
+     * 不在此处执行悬空碎渣剪枝，因为同批被推的相邻方块可能仍处于 {@code MOVING_PISTON} 过渡态。
+     *
+     * @param pos     落位后的目标方块坐标
+     * @param carried 随移动实体携带的损伤快照
+     * @return 成功写入并保留损伤时返回 {@code true}；丢弃或触发整块坍塌时返回 {@code false}
+     */
+    public boolean restoreMovedDamage(@NotNull BlockPos pos, @NotNull BlockVoxelDamage carried) {
+        if (carried.isEmpty()) return false;
+        VoxelDamageSettings.Snapshot settings = VoxelDamageSettings.current();
+        if (!settings.enabled()) return false;
+        LevelChunk chunk = getLoadedChunk(pos.getX() >> 4, pos.getZ() >> 4);
+        if (chunk == null) return false;
+        BlockState state = getBlockStateFast(chunk, pos.getX(), pos.getY(), pos.getZ());
+        if (state == null || !isBlockCarvable(level, pos, state)) return false;
+        VoxelSolidMaskCache.Entry solidEntry = VoxelSolidMaskCache.get(state);
+        if (solidEntry.solidCount <= 0) return false;
+
+        long[] clippedMask = new long[VoxelBitMath.WORD_COUNT];
+        int limit = Math.min(Math.min(clippedMask.length, carried.carvedMask.length), solidEntry.mask.length);
+        int carvedSolidCount = 0;
+        for (int w = 0; w < limit; w++) {
+            long word = carried.carvedMask[w] & solidEntry.mask[w];
+            clippedMask[w] = word;
+            if (word != 0L) {
+                carvedSolidCount += Long.bitCount(word);
+            }
+        }
+        if (carvedSolidCount <= 0) return false;
+
+        int remaining = Math.max(0, solidEntry.solidCount - carvedSolidCount);
+        float remainingRatio = (float) remaining / (float) solidEntry.solidCount;
+        if (remaining == 0 || remainingRatio <= settings.collapseRemainingRatio()) {
+            if (settings.dropItemsOnCollapse()) {
+                level.destroyBlock(pos, true);
+            } else {
+                level.removeBlock(pos, false);
+            }
+            return false;
+        }
+
+        AttachmentType<ChunkVoxelDamage> attachmentType = VoxelCarve.CHUNK_VOXEL_DAMAGE.get();
+        ChunkVoxelDamage chunkDamage = chunk.getData(attachmentType);
+        long posKey = pos.asLong();
+        BlockVoxelDamage previous = chunkDamage.entries.get(posKey);
+        if (previous == null && chunkDamage.entries.size() >= settings.maxDamagedBlocksPerChunk()) {
+            return false;
+        }
+
+        long recoverAt = settings.recoveryDelayTicks() > 0
+            ? (carried.recoverAtGameTime > 0L ? carried.recoverAtGameTime : level.getGameTime() + settings.recoveryDelayTicks())
+            : 0L;
+        int effectiveHalfMask = VoxelHalfCollision.computeEffectiveHalfMask(
+            solidEntry, clippedMask, settings.halfVoxelCollisionThreshold()
+        );
+        BlockVoxelDamage restored = new BlockVoxelDamage(
+            clippedMask, carvedSolidCount, 1, recoverAt, effectiveHalfMask, carried.scorchLevel
+        );
+        chunkDamage.entries.put(posKey, restored);
+        if (previous == null) {
+            totalDamagedBlocks++;
+        }
+
+        int oldHalfMask = previous != null ? previous.effectiveHalfMask : VoxelHalfCollision.UNCHANGED;
+        if (effectiveHalfMask != oldHalfMask) {
+            if (effectiveHalfMask >= 0) {
+                reducedCollisionHalfMasks.put(posKey, effectiveHalfMask);
+            } else {
+                reducedCollisionHalfMasks.remove(posKey);
+            }
+            notifyServerCollisionChanged(SectionPos.of(pos));
+            level.getLightEngine().checkBlock(pos);
+        }
+
+        if (previous != null && previous.recoverAtGameTime > 0L && previous.recoverAtGameTime == chunkDamage.earliestRecoverAt) {
+            chunkDamage.recomputeEarliestRecoverAt();
+        }
+        if (settings.recoveryDelayTicks() > 0 && recoverAt > 0L) {
+            chunkDamage.noteRecoverAt(recoverAt);
+            activeRecoveryChunks.add(chunk);
+        } else if (chunkDamage.earliestRecoverAt == Long.MAX_VALUE) {
+            activeRecoveryChunks.remove(chunk);
+        }
+
+        chunk.setUnsaved(true);
+        markDirtyBlock(pos);
+        return true;
+    }
+
+    private void handleBlockStateChanged(@NotNull BlockPos pos, @NotNull BlockState oldState, @NotNull BlockState newState) {
+        LevelChunk chunk = getLoadedChunk(pos.getX() >> 4, pos.getZ() >> 4);
+        if (chunk == null) return;
+        AttachmentType<ChunkVoxelDamage> attachmentType = VoxelCarve.CHUNK_VOXEL_DAMAGE.get();
+        if (!chunk.hasData(attachmentType)) return;
+        if (!chunk.getData(attachmentType).entries.containsKey(pos.asLong())) return;
+        if (shouldPreserveDamageOnStateChange(level, pos, oldState, newState)) return;
+        clearBlock(pos);
     }
 
     /**

@@ -8,6 +8,8 @@ import io.github.sweetzonzi.voxel_carve.client.VoxelDamageMeshBuilder;
 import io.github.sweetzonzi.voxel_carve.client.VoxelHeatOverlayRenderer;
 import io.github.sweetzonzi.voxel_carve.core.BlockVoxelDamage;
 import io.github.sweetzonzi.voxel_carve.core.ChunkVoxelDamage;
+import io.github.sweetzonzi.voxel_carve.core.LevelVoxelDamageManager;
+import io.github.sweetzonzi.voxel_carve.core.PistonDamageTransfer;
 import io.github.sweetzonzi.voxel_carve.core.VoxelBitMath;
 import io.github.sweetzonzi.voxel_carve.core.VoxelBlockClipper;
 import io.github.sweetzonzi.voxel_carve.core.VoxelCarveMath;
@@ -24,9 +26,14 @@ import net.minecraft.SharedConstants;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.SectionPos;
+import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.GrassBlock;
+import net.minecraft.world.level.block.LeavesBlock;
+import net.minecraft.world.level.block.RedStoneOreBlock;
+import net.minecraft.world.level.block.piston.PistonBaseBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.Vec3;
 import org.junit.jupiter.api.BeforeAll;
@@ -798,6 +805,145 @@ class VoxelCarveCoreTest {
         renderer.pruneBlockQuads(0, -1, 0, partialHole);
         assertEquals(1, renderer.activePatchCount());
         renderer.clear();
+    }
+
+    @Test
+    void compatibleStateTransitionsPreserveDamageWithoutCrossBlockBleed() {
+        // 正向：同方块属性变更
+        assertTrue(LevelVoxelDamageManager.isCompatibleStateTransition(
+            Blocks.GRASS_BLOCK.defaultBlockState().setValue(GrassBlock.SNOWY, false),
+            Blocks.GRASS_BLOCK.defaultBlockState().setValue(GrassBlock.SNOWY, true)
+        ));
+        assertTrue(LevelVoxelDamageManager.isCompatibleStateTransition(
+            Blocks.OAK_LEAVES.defaultBlockState().setValue(LeavesBlock.DISTANCE, 1),
+            Blocks.OAK_LEAVES.defaultBlockState().setValue(LeavesBlock.DISTANCE, 4)
+        ));
+        assertTrue(LevelVoxelDamageManager.isCompatibleStateTransition(
+            Blocks.REDSTONE_ORE.defaultBlockState().setValue(RedStoneOreBlock.LIT, false),
+            Blocks.REDSTONE_ORE.defaultBlockState().setValue(RedStoneOreBlock.LIT, true)
+        ));
+
+        // 正向：自然演替族
+        assertTrue(LevelVoxelDamageManager.isCompatibleStateTransition(
+            Blocks.DIRT.defaultBlockState(), Blocks.GRASS_BLOCK.defaultBlockState()
+        ));
+        assertTrue(LevelVoxelDamageManager.isCompatibleStateTransition(
+            Blocks.GRASS_BLOCK.defaultBlockState(), Blocks.DIRT.defaultBlockState()
+        ));
+        assertTrue(LevelVoxelDamageManager.isCompatibleStateTransition(
+            Blocks.DIRT.defaultBlockState(), Blocks.MYCELIUM.defaultBlockState()
+        ));
+        assertTrue(LevelVoxelDamageManager.isCompatibleStateTransition(
+            Blocks.MYCELIUM.defaultBlockState(), Blocks.DIRT.defaultBlockState()
+        ));
+        assertTrue(LevelVoxelDamageManager.isCompatibleStateTransition(
+            Blocks.NETHERRACK.defaultBlockState(), Blocks.CRIMSON_NYLIUM.defaultBlockState()
+        ));
+        assertTrue(LevelVoxelDamageManager.isCompatibleStateTransition(
+            Blocks.WARPED_NYLIUM.defaultBlockState(), Blocks.NETHERRACK.defaultBlockState()
+        ));
+        assertTrue(LevelVoxelDamageManager.isCompatibleStateTransition(
+            Blocks.COPPER_BLOCK.defaultBlockState(), Blocks.EXPOSED_COPPER.defaultBlockState()
+        ));
+        assertTrue(LevelVoxelDamageManager.isCompatibleStateTransition(
+            Blocks.EXPOSED_COPPER.defaultBlockState(), Blocks.OXIDIZED_COPPER.defaultBlockState()
+        ));
+        assertTrue(LevelVoxelDamageManager.isCompatibleStateTransition(
+            Blocks.COPPER_BLOCK.defaultBlockState(), Blocks.WAXED_COPPER_BLOCK.defaultBlockState()
+        ));
+        assertTrue(LevelVoxelDamageManager.isCompatibleStateTransition(
+            Blocks.WAXED_COPPER_BLOCK.defaultBlockState(), Blocks.COPPER_BLOCK.defaultBlockState()
+        ));
+        assertTrue(LevelVoxelDamageManager.isCompatibleStateTransition(
+            Blocks.CUT_COPPER_SLAB.defaultBlockState(), Blocks.EXPOSED_CUT_COPPER_SLAB.defaultBlockState()
+        ));
+        assertTrue(LevelVoxelDamageManager.isCompatibleStateTransition(
+            Blocks.TUBE_CORAL_BLOCK.defaultBlockState(), Blocks.DEAD_TUBE_CORAL_BLOCK.defaultBlockState()
+        ));
+        assertTrue(LevelVoxelDamageManager.isCompatibleStateTransition(
+            Blocks.RED_CONCRETE_POWDER.defaultBlockState(), Blocks.RED_CONCRETE.defaultBlockState()
+        ));
+        assertTrue(LevelVoxelDamageManager.isCompatibleStateTransition(
+            Blocks.SPONGE.defaultBlockState(), Blocks.WET_SPONGE.defaultBlockState()
+        ));
+        assertTrue(LevelVoxelDamageManager.isCompatibleStateTransition(
+            Blocks.WET_SPONGE.defaultBlockState(), Blocks.SPONGE.defaultBlockState()
+        ));
+        assertTrue(LevelVoxelDamageManager.isCompatibleStateTransition(
+            Blocks.STONE.defaultBlockState(), Blocks.SCULK.defaultBlockState()
+        ));
+
+        // 反向：异质替换、几何变化或不可雕刻目标一律拒绝保留
+        assertFalse(LevelVoxelDamageManager.isCompatibleStateTransition(
+            Blocks.STONE.defaultBlockState(), Blocks.AIR.defaultBlockState()
+        ));
+        assertFalse(LevelVoxelDamageManager.isCompatibleStateTransition(
+            Blocks.DIRT.defaultBlockState(), Blocks.WATER.defaultBlockState()
+        ));
+        assertFalse(LevelVoxelDamageManager.isCompatibleStateTransition(
+            Blocks.STONE.defaultBlockState(), Blocks.OAK_PLANKS.defaultBlockState()
+        ));
+        assertFalse(LevelVoxelDamageManager.isCompatibleStateTransition(
+            Blocks.DIRT.defaultBlockState(), Blocks.IRON_BLOCK.defaultBlockState()
+        ));
+        assertFalse(LevelVoxelDamageManager.isCompatibleStateTransition(
+            Blocks.COPPER_BLOCK.defaultBlockState(), Blocks.CUT_COPPER.defaultBlockState()
+        ));
+        assertFalse(LevelVoxelDamageManager.isCompatibleStateTransition(
+            Blocks.DIRT.defaultBlockState(), Blocks.DIRT_PATH.defaultBlockState()
+        ));
+        assertFalse(LevelVoxelDamageManager.isCompatibleStateTransition(
+            Blocks.DIRT.defaultBlockState(), Blocks.FARMLAND.defaultBlockState()
+        ));
+        assertFalse(LevelVoxelDamageManager.isCompatibleStateTransition(
+            Blocks.MUD.defaultBlockState(), Blocks.CLAY.defaultBlockState()
+        ));
+        assertFalse(LevelVoxelDamageManager.isCompatibleStateTransition(
+            Blocks.PISTON.defaultBlockState().setValue(PistonBaseBlock.EXTENDED, false),
+            Blocks.PISTON.defaultBlockState().setValue(PistonBaseBlock.EXTENDED, true)
+        ));
+        assertFalse(LevelVoxelDamageManager.isCompatibleStateTransition(
+            Blocks.DEAD_TUBE_CORAL_BLOCK.defaultBlockState(), Blocks.TUBE_CORAL_BLOCK.defaultBlockState()
+        ));
+        assertFalse(LevelVoxelDamageManager.isCompatibleStateTransition(
+            Blocks.SCULK.defaultBlockState(), Blocks.STONE.defaultBlockState()
+        ));
+        assertFalse(LevelVoxelDamageManager.isCompatibleStateTransition(
+            Blocks.STONE.defaultBlockState(), Blocks.CHEST.defaultBlockState()
+        ));
+    }
+
+    @Test
+    void pistonDamageTransferNbtRoundTripAndReentrancy() {
+        long[] mask = new long[VoxelBitMath.WORD_COUNT];
+        VoxelBitMath.setBit(mask, 3, 4, 5);
+        VoxelBitMath.setBit(mask, 15, 14, 13);
+        BlockVoxelDamage src = new BlockVoxelDamage(mask, 2, 7, 12345L, VoxelHalfCollision.UNCHANGED, 11);
+
+        CompoundTag tag = new CompoundTag();
+        PistonDamageTransfer.writeNbt(tag, src);
+        assertTrue(tag.contains(PistonDamageTransfer.NBT_KEY));
+
+        BlockVoxelDamage decoded = PistonDamageTransfer.readNbt(tag);
+        assertNotNull(decoded);
+        assertArrayEquals(mask, decoded.carvedMask);
+        assertEquals(2, decoded.carvedSolidCount);
+        assertEquals(12345L, decoded.recoverAtGameTime);
+        assertEquals(11, decoded.scorchLevel);
+        assertEquals(VoxelHalfCollision.UNCHANGED, decoded.effectiveHalfMask);
+
+        CompoundTag emptyTag = new CompoundTag();
+        assertNull(PistonDamageTransfer.readNbt(emptyTag));
+        PistonDamageTransfer.writeNbt(emptyTag, new BlockVoxelDamage());
+        assertFalse(emptyTag.contains(PistonDamageTransfer.NBT_KEY));
+
+        // 嵌套压栈/出栈与空操作安全
+        PistonDamageTransfer.beginMove();
+        PistonDamageTransfer.beginMove();
+        PistonDamageTransfer.attachCarriedDamage(null);
+        PistonDamageTransfer.endMove();
+        PistonDamageTransfer.endMove();
+        PistonDamageTransfer.endMove();
     }
 
     private static void clearBit(long[] mask, int idx) {
