@@ -1,6 +1,6 @@
 # VoxelCarve
 
-A lightweight, pure-Java 16×16×16 sub-voxel terrain destruction library for Minecraft (`1.21.1` NeoForge).
+A lightweight, pure-Java 16×16×16 sub-voxel terrain destruction library for Minecraft (`1.20.1` Forge).
 
 ## Features
 
@@ -25,9 +25,9 @@ repositories {
 }
 
 dependencies {
-    implementation 'io.github.sweetzonzi:voxel_carve-1.21.1-neoforge:1.0.0'
-    // Optional: bundle via NeoForge Jar-in-Jar (keeps independent JAR boundary for LGPL-3.0 compliance)
-    jarJar 'io.github.sweetzonzi:voxel_carve-1.21.1-neoforge:1.0.0'
+    implementation 'io.github.sweetzonzi:voxel_carve-1.20.1-forge:1.0.0'
+    // Optional: bundle via Forge Jar-in-Jar (keeps independent JAR boundary for LGPL-3.0 compliance)
+    jarJar 'io.github.sweetzonzi:voxel_carve-1.20.1-forge:1.0.0'
 }
 ```
 

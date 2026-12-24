@@ -4,12 +4,13 @@ import net.minecraft.client.renderer.block.BlockModelShaper;
 import net.minecraft.client.resources.model.BakedModel;
 import net.minecraft.client.resources.model.ModelResourceLocation;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.RenderShape;
 import net.minecraft.world.level.block.state.BlockState;
-import net.neoforged.bus.api.IEventBus;
-import net.neoforged.neoforge.client.event.ModelEvent;
-import net.neoforged.neoforge.common.NeoForge;
+import net.minecraftforge.client.event.ModelEvent;
+import net.minecraftforge.common.MinecraftForge;
+import net.minecraftforge.eventbus.api.IEventBus;
 import org.jetbrains.annotations.NotNull;
 
 import java.util.IdentityHashMap;
@@ -34,8 +35,8 @@ public final class VoxelCarveClient {
     public static void init(@NotNull IEventBus modEventBus) {
         ClientVoxelDamage.init();
         modEventBus.addListener(VoxelCarveClient::onModifyBakingResult);
-        NeoForge.EVENT_BUS.register(ClientVoxelDamage.INSTANCE);
-        NeoForge.EVENT_BUS.register(VoxelHeatOverlayRenderer.INSTANCE);
+        MinecraftForge.EVENT_BUS.register(ClientVoxelDamage.INSTANCE);
+        MinecraftForge.EVENT_BUS.register(VoxelHeatOverlayRenderer.INSTANCE);
     }
 
     /**
@@ -43,7 +44,7 @@ public final class VoxelCarveClient {
      * 精准包装为 {@link VoxelDamageBakedModel}（跳过空气、方块实体特殊渲染器、物品与独立模型）。
      */
     private static void onModifyBakingResult(ModelEvent.ModifyBakingResult event) {
-        Map<ModelResourceLocation, BakedModel> bakedModels = event.getModels();
+        Map<ResourceLocation, BakedModel> bakedModels = event.getModels();
         IdentityHashMap<BakedModel, VoxelDamageBakedModel> sharedWrappers = new IdentityHashMap<>();
 
         for (Block block : BuiltInRegistries.BLOCK) {

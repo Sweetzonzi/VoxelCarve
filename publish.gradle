@@ -1,8 +1,8 @@
 publishing {
     publications {
         register('mavenJava', MavenPublication) {
-            from components.java
-            artifactId = "${mod_id}-${minecraft_version}-neoforge"
+            artifactId = "${mod_id}-${minecraft_version}-forge"
+            artifact(tasks.named('reobfJar'))
             pom {
                 name = mod_name
                 description = mod_description
@@ -17,10 +17,6 @@ publishing {
                         id = 'sweetzonzi'
                         name = mod_authors
                     }
-                }
-                withXml {
-                    def root = asNode()
-                    root.dependencies*.replaceNode {}
                 }
             }
         }

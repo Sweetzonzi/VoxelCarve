@@ -2,15 +2,16 @@ package io.github.sweetzonzi.voxel_carve.core;
 
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.chunk.LevelChunk;
-import net.neoforged.bus.api.EventPriority;
-import net.neoforged.bus.api.SubscribeEvent;
-import net.neoforged.neoforge.event.level.ChunkEvent;
-import net.neoforged.neoforge.event.level.ChunkWatchEvent;
-import net.neoforged.neoforge.event.level.LevelEvent;
-import net.neoforged.neoforge.event.tick.LevelTickEvent;
+import net.minecraftforge.event.TickEvent;
+import net.minecraftforge.event.level.ChunkDataEvent;
+import net.minecraftforge.event.level.ChunkEvent;
+import net.minecraftforge.event.level.ChunkWatchEvent;
+import net.minecraftforge.event.level.LevelEvent;
+import net.minecraftforge.eventbus.api.EventPriority;
+import net.minecraftforge.eventbus.api.SubscribeEvent;
 
 /**
- * 地形微体素破坏的公共生命周期事件监听（跨线程收集器排空 / 区块加载与同步 / 自动恢复 / 刷包）。
+ * 地形微体素破坏的公共生命周期事件监听（跨线程收集器排空 / 区块 NBT 持久化 / 加载同步 / 自动恢复 / 刷包）。
  */
 public final class TerrainVoxelDamageEvents {
 
@@ -18,8 +19,9 @@ public final class TerrainVoxelDamageEvents {
     }
 
     @SubscribeEvent(priority = EventPriority.HIGH)
-    public static void onLevelTickPre(LevelTickEvent.Pre event) {
-        if (!(event.getLevel() instanceof ServerLevel level)) return;
+    public static void onLevelTickStart(TickEvent.LevelTickEvent event) {
+        if (event.phase != TickEvent.Phase.START) return;
+        if (!(event.level instanceof ServerLevel level)) return;
         LevelVoxelDamageManager mgr = LevelVoxelDamageManager.getOrNull(level);
         if (mgr != null) {
             mgr.drainAsyncQueue();
@@ -27,8 +29,9 @@ public final class TerrainVoxelDamageEvents {
     }
 
     @SubscribeEvent(priority = EventPriority.LOWEST)
-    public static void onLevelTickPost(LevelTickEvent.Post event) {
-        if (!(event.getLevel() instanceof ServerLevel level)) return;
+    public static void onLevelTickEnd(TickEvent.LevelTickEvent event) {
+        if (event.phase != TickEvent.Phase.END) return;
+        if (!(event.level instanceof ServerLevel level)) return;
         LevelVoxelDamageManager mgr = LevelVoxelDamageManager.getOrNull(level);
         if (mgr == null) return;
         mgr.drainAsyncQueue();
@@ -37,11 +40,26 @@ public final class TerrainVoxelDamageEvents {
     }
 
     @SubscribeEvent
-    public static void onChunkWatchSent(ChunkWatchEvent.Sent event) {
+    public static void onChunkWatch(ChunkWatchEvent.Watch event) {
         ServerLevel level = event.getLevel();
         LevelVoxelDamageManager mgr = LevelVoxelDamageManager.getOrNull(level);
         if (mgr == null) mgr = LevelVoxelDamageManager.get(level);
         mgr.sendChunkToPlayer(event.getChunk(), event.getPlayer());
+    }
+
+    @SubscribeEvent
+    public static void onChunkDataLoad(ChunkDataEvent.Load event) {
+        if (!(event.getLevel() instanceof ServerLevel level)) return;
+        LevelVoxelDamageManager.get(level).onChunkDataLoad(event.getChunk().getPos(), event.getData());
+    }
+
+    @SubscribeEvent
+    public static void onChunkDataSave(ChunkDataEvent.Save event) {
+        if (!(event.getLevel() instanceof ServerLevel level)) return;
+        LevelVoxelDamageManager mgr = LevelVoxelDamageManager.getOrNull(level);
+        if (mgr != null) {
+            mgr.onChunkDataSave(event.getChunk().getPos(), event.getData());
+        }
     }
 
     @SubscribeEvent

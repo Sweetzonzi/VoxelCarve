@@ -15,6 +15,7 @@ import net.minecraft.core.SectionPos;
 import net.minecraft.gametest.framework.GameTest;
 import net.minecraft.gametest.framework.GameTestHelper;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.animal.Pig;
 import net.minecraft.world.entity.projectile.Arrow;
@@ -28,8 +29,8 @@ import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.phys.shapes.CollisionContext;
 import net.minecraft.world.phys.shapes.VoxelShape;
-import net.neoforged.neoforge.gametest.GameTestHolder;
-import net.neoforged.neoforge.gametest.PrefixGameTestTemplate;
+import net.minecraftforge.gametest.GameTestHolder;
+import net.minecraftforge.gametest.PrefixGameTestTemplate;
 
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -108,13 +109,13 @@ public final class VoxelCarveGameTest {
         Vec3 rayEnd = new Vec3(frontPos.getX() + 0.5, frontPos.getY() + 0.5, backPos.getZ() + 0.8);
 
         BlockHitResult colliderHit = level.clip(new ClipContext(
-            rayStart, rayEnd, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, CollisionContext.empty()
+            rayStart, rayEnd, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, (Entity) null
         ));
         helper.assertTrue(colliderHit.getType() == HitResult.Type.BLOCK && colliderHit.getBlockPos().equals(backPos),
             "COLLIDER 射线应穿过通孔命中后墙");
 
         BlockState frontState = level.getBlockState(frontPos);
-        ClipContext directCtx = new ClipContext(rayStart, rayEnd, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, CollisionContext.empty());
+        ClipContext directCtx = new ClipContext(rayStart, rayEnd, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, (Entity) null);
         VoxelShape directShape = directCtx.getBlockShape(frontState, level, frontPos);
         BlockHitResult directHoleHit = level.clipWithInteractionOverride(rayStart, rayEnd, frontPos, directShape, frontState);
         helper.assertTrue(directHoleHit == null, "直调 clipWithInteractionOverride 穿孔应返回 null");

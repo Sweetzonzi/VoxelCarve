@@ -21,8 +21,8 @@
 
 ## Project facts
 
-- **Branch layout**: one branch per loader (`1.21.1-neoforge`, Java 21; `1.20.1-forge`, Java 17 when ported).
-- **mod_id**: `voxel_carve` | **group**: `io.github.sweetzonzi` | **artifactId**: `voxel_carve-1.21.1-neoforge`
+- **Branch layout**: one branch per loader (`1.21.1-neoforge`, Java 21; `1.20.1-forge`, Java 17 — current branch).
+- **mod_id**: `voxel_carve` | **group**: `io.github.sweetzonzi` | **artifactId**: `voxel_carve-1.20.1-forge` (publishes `reobfJar` with `voxel_carve.refmap.json` and `MixinConfigs` manifest)
 - **Pure Java, zero third-party runtime dependencies** (no Kotlin, no Bullet).
 - **License**: GNU LGPL 3.0 (`META-INF/LICENSE` bundled in JAR; safe for MIT/other mods to embed via NeoForge `jarJar` as an independent replaceable sub-JAR).
 
@@ -30,7 +30,7 @@
 
 ```
 io.github.sweetzonzi.voxel_carve/
-├── VoxelCarve.java              # @Mod entrypoint (Attachment, Payloads, Configs, Events)
+├── VoxelCarve.java              # @Mod entrypoint (SimpleChannel, Configs, Events)
 ├── api/                         # Public main-thread API & pure thread-safe math facade
 │   ├── TerrainVoxelDamage.java  # Main-thread carve / query / slice-walk entrypoint
 │   ├── VoxelCarveProfile.java   # Roughness, seed, scorch (0..1), heat (0..1), 4+4-bit styleByte
@@ -43,11 +43,11 @@ io.github.sweetzonzi.voxel_carve/
 │       ├── VoxelDamageListener.java   # Dirty section callbacks (server damage, server/client 2x2x2 collision)
 │       └── ThreadVoxelOverlay.java    # Optional worker-thread Read-Your-Own-Writes overlay
 ├── config/                      # VoxelCarveServerConfig (SERVER, default 600t delay / 20t step) & VoxelCarveClientConfig (CLIENT)
-├── core/                        # Bit math, solid mask cache, 2x2x2 collision, floating pruner, inward recovery grower, level manager
-├── network/                     # SectionVoxelDamagePayload (RLE snapshot + 4-bit scorch) & SectionVoxelOpsPayload (deterministic ops + 2B RecoverGrow)
-├── client/                      # VoxelDamageBakedModel, VoxelDamageMeshBuilder (scorch + 2-tier rim), VoxelHeatOverlayRenderer (AFTER_BLOCK_ENTITIES)
-├── mixin/                       # Arrow hole, BlockGetter clip, ClipContext mode, BlockStateBase 2x2x2 collision/light, ServerLevel state change
-└── gametest/                    # Excluded from release JAR (empty_platform.nbt in data/voxel_carve/structure/)
+├── core/                        # Bit math, solid mask cache, 2x2x2 collision, floating pruner, inward recovery grower, ChunkDataEvent NBT persistence, level manager
+├── network/                     # VoxelCarveNetwork (SimpleChannel), SectionVoxelDamagePayload (RLE snapshot + 4-bit scorch) & SectionVoxelOpsPayload (deterministic ops + 2B RecoverGrow)
+├── client/                      # VoxelDamageBakedModel, VoxelDamageMeshBuilder (scorch + 2-tier rim), VoxelHeatOverlayRenderer (AFTER_BLOCK_ENTITIES, frustum-culled)
+├── mixin/                       # Arrow hole (@Redirect), Level clipWithInteractionOverride, ClipContext mode, BlockStateBase 2x2x2 collision/light, ServerLevel state change
+└── gametest/                    # Excluded from release JAR (empty_platform.snbt in data/voxel_carve/gameteststructures/)
 ```
 
 ## Key invariants

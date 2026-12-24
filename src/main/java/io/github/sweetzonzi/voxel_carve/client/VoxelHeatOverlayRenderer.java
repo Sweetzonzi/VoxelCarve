@@ -14,8 +14,8 @@ import net.minecraft.util.RandomSource;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
-import net.neoforged.bus.api.SubscribeEvent;
-import net.neoforged.neoforge.client.event.RenderLevelStageEvent;
+import net.minecraftforge.client.event.RenderLevelStageEvent;
+import net.minecraftforge.eventbus.api.SubscribeEvent;
 import org.jetbrains.annotations.NotNull;
 import org.joml.Matrix4f;
 
@@ -76,7 +76,11 @@ public final class VoxelHeatOverlayRenderer {
         }
     }
 
-    private static final class RenderTypeHolder {
+    private static final class RenderTypeHolder extends RenderStateShard {
+        private RenderTypeHolder() {
+            super("voxel_carve_heat_holder", () -> {}, () -> {});
+        }
+
         static final RenderType HEAT_RENDER_TYPE = RenderType.create(
             "voxel_carve_heat_glow",
             DefaultVertexFormat.POSITION_COLOR,
@@ -85,10 +89,10 @@ public final class VoxelHeatOverlayRenderer {
             false,
             true,
             RenderType.CompositeState.builder()
-                .setShaderState(RenderStateShard.RENDERTYPE_LIGHTNING_SHADER)
-                .setWriteMaskState(RenderStateShard.COLOR_WRITE)
-                .setTransparencyState(RenderStateShard.LIGHTNING_TRANSPARENCY)
-                .setCullState(RenderStateShard.NO_CULL)
+                .setShaderState(RENDERTYPE_LIGHTNING_SHADER)
+                .setWriteMaskState(COLOR_WRITE)
+                .setTransparencyState(LIGHTNING_TRANSPARENCY)
+                .setCullState(NO_CULL)
                 .createCompositeState(false)
         );
     }
@@ -321,10 +325,10 @@ public final class VoxelHeatOverlayRenderer {
                 int r = (int) (baseR * fw);
                 int g = (int) (baseG * fw);
                 int b = (int) (baseB * fw);
-                consumer.addVertex(matrix, ox + data[off],     oy + data[off + 1],  oz + data[off + 2]).setColor(r, g, b, baseA);
-                consumer.addVertex(matrix, ox + data[off + 3], oy + data[off + 4],  oz + data[off + 5]).setColor(r, g, b, baseA);
-                consumer.addVertex(matrix, ox + data[off + 6], oy + data[off + 7],  oz + data[off + 8]).setColor(r, g, b, baseA);
-                consumer.addVertex(matrix, ox + data[off + 9], oy + data[off + 10], oz + data[off + 11]).setColor(r, g, b, baseA);
+                consumer.vertex(matrix, ox + data[off],     oy + data[off + 1],  oz + data[off + 2]).color(r, g, b, baseA).endVertex();
+                consumer.vertex(matrix, ox + data[off + 3], oy + data[off + 4],  oz + data[off + 5]).color(r, g, b, baseA).endVertex();
+                consumer.vertex(matrix, ox + data[off + 6], oy + data[off + 7],  oz + data[off + 8]).color(r, g, b, baseA).endVertex();
+                consumer.vertex(matrix, ox + data[off + 9], oy + data[off + 10], oz + data[off + 11]).color(r, g, b, baseA).endVertex();
             }
         }
 

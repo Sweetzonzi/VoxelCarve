@@ -25,6 +25,7 @@ import net.minecraft.SharedConstants;
 import net.minecraft.client.renderer.block.model.BakedQuad;
 import net.minecraft.client.renderer.texture.SpriteContents;
 import net.minecraft.client.renderer.texture.TextureAtlasSprite;
+import net.minecraft.client.resources.metadata.animation.AnimationMetadataSection;
 import net.minecraft.client.resources.metadata.animation.FrameSize;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
@@ -35,7 +36,6 @@ import net.minecraft.nbt.NbtOps;
 import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.Bootstrap;
-import net.minecraft.server.packs.resources.ResourceMetadata;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.Vec3;
@@ -213,9 +213,10 @@ class VoxelCarveBenchmarkTest {
         });
 
         // 1D. 客户端网格生成（洁净重写后的 16-bit 行位图条带 + 直写 DefaultVertexFormat.BLOCK）
-        ResourceLocation dummyLoc = ResourceLocation.fromNamespaceAndPath(VoxelCarve.MOD_ID, "bench_stone");
+        @SuppressWarnings("removal")
+        ResourceLocation dummyLoc = new ResourceLocation(VoxelCarve.MOD_ID, "bench_stone");
         NativeImage img = new NativeImage(16, 16, false);
-        SpriteContents contents = new SpriteContents(dummyLoc, new FrameSize(16, 16), img, ResourceMetadata.EMPTY);
+        SpriteContents contents = new SpriteContents(dummyLoc, new FrameSize(16, 16), img, AnimationMetadataSection.EMPTY);
         TextureAtlasSprite stubSprite = new BenchSprite(dummyLoc, contents);
         BakedQuad southFaceQuad = makeFullSouthFaceQuad(stubSprite);
         List<BakedQuad> quadOut = new ArrayList<>(64);
@@ -299,7 +300,8 @@ class VoxelCarveBenchmarkTest {
         System.out.println("  " + "-".repeat(78));
         for (int count : new int[]{10, 50, 100, 512}) {
             ChunkVoxelDamage chunk = buildSampleChunk(count, rifleHole, apfsdsHole, blastCavity);
-            net.minecraft.nbt.Tag encoded = ChunkVoxelDamage.CODEC.encodeStart(NbtOps.INSTANCE, chunk).getOrThrow();
+            net.minecraft.nbt.Tag encoded = ChunkVoxelDamage.CODEC.encodeStart(NbtOps.INSTANCE, chunk)
+                .getOrThrow(false, msg -> { throw new IllegalStateException(msg); });
             CompoundTag wrapper = new CompoundTag();
             wrapper.put("chunk_voxel_damage", encoded);
 
@@ -351,7 +353,7 @@ class VoxelCarveBenchmarkTest {
             snap40.add(new SectionVoxelDamagePayload.BlockEntry(idx40[i], m, 12));
         }
         FriendlyByteBuf snapBuf = new FriendlyByteBuf(Unpooled.buffer());
-        SectionVoxelDamagePayload.STREAM_CODEC.encode(snapBuf, new SectionVoxelDamagePayload(SectionPos.of(0, 4, 0), snap40));
+        new SectionVoxelDamagePayload(SectionPos.of(0, 4, 0), snap40).encode(snapBuf);
         int snap40Bytes = snapBuf.readableBytes();
         System.out.printf("  %-44s | %8d B | %10d B | %9.1fx%n",
             "Chunk-load RLE snapshot (40 mixed blocks)", snap40Bytes, 40 * 512, (40.0 * 512.0) / snap40Bytes);
@@ -378,7 +380,7 @@ class VoxelCarveBenchmarkTest {
 
     private static int reportOpPacket(String label, SectionVoxelOpsPayload payload, int blocks) {
         FriendlyByteBuf buf = new FriendlyByteBuf(Unpooled.buffer());
-        SectionVoxelOpsPayload.STREAM_CODEC.encode(buf, payload);
+        payload.encode(buf);
         int bytes = buf.readableBytes();
         int raw = blocks * 512;
         System.out.printf("  %-44s | %8d B | %10d B | %9.1fx%n", label, bytes, raw, (double) raw / bytes);
@@ -409,8 +411,8 @@ class VoxelCarveBenchmarkTest {
             v[off + 1] = Float.floatToRawIntBits(pts[i][1]);
             v[off + 2] = Float.floatToRawIntBits(pts[i][2]);
             v[off + 3] = 0xFFFFFFFF;
-            v[off + 4] = Float.floatToRawIntBits(sprite.getU(pts[i][3]));
-            v[off + 5] = Float.floatToRawIntBits(sprite.getV(pts[i][4]));
+            v[off + 4] = Float.floatToRawIntBits(sprite.getU(pts[i][3] * 16.0));
+            v[off + 5] = Float.floatToRawIntBits(sprite.getV(pts[i][4] * 16.0));
             v[off + 6] = 0;
             v[off + 7] = 127 << 16;
         }

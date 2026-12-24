@@ -5,16 +5,20 @@ import com.mojang.serialization.codecs.RecordCodecBuilder;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.objects.ObjectIterator;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.ListTag;
+import net.minecraft.nbt.Tag;
+import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.stream.LongStream;
 
 /**
- * 挂在 {@code LevelChunk} 上的稀疏微体素损伤 Attachment 数据。
+ * 按 {@code LevelChunk} 存储的稀疏微体素损伤数据（1.20.1 Forge 随区块 NBT {@code ChunkDataEvent} 持久化）。
  * <p>
- * 线程安全契约：本对象仅在服务端主线程读写（反序列化阶段由区块 IO 线程通过 {@link #CODEC} 构造，
- * 并在 {@link LevelVoxelDamageManager#onChunkLoaded} 接管至主线程后才投入使用）。
+ * 线程安全契约：本对象仅在服务端主线程读写（反序列化阶段由区块 IO 线程构造，并在主线程接管后投入使用）。
  * <p>
  * 关键不变量：
  * <ul>
@@ -25,6 +29,9 @@ import java.util.stream.LongStream;
  * </ul>
  */
 public final class ChunkVoxelDamage {
+
+    /** 写入区块根 NBT 的持久化字段键名。 */
+    public static final String NBT_KEY = "voxel_carve_damage";
 
     /** 本区块内的受损方块稀疏映射表（键为 {@code BlockPos.asLong()}）。 */
     public final Long2ObjectOpenHashMap<BlockVoxelDamage> entries;
@@ -96,6 +103,74 @@ public final class ChunkVoxelDamage {
         return min;
     }
 
+    /**
+     * 将本区块的非空受损条目序列化为 {@link ListTag}（供 Forge {@code ChunkDataEvent.Save} 持久化）。
+     *
+     * @return 包含全部有效受损方块的 NBT 列表
+     */
+    public @NotNull ListTag writeToNbt() {
+        ListTag list = new ListTag();
+        ObjectIterator<Long2ObjectMap.Entry<BlockVoxelDamage>> it = entries.long2ObjectEntrySet().fastIterator();
+        while (it.hasNext()) {
+            Long2ObjectMap.Entry<BlockVoxelDamage> entry = it.next();
+            BlockVoxelDamage dmg = entry.getValue();
+            long[] trimmed = VoxelBitMath.trimTrailingZeros(dmg.carvedMask);
+            if (trimmed.length == 0) continue;
+            CompoundTag tag = new CompoundTag();
+            tag.putLong("p", entry.getLongKey());
+            tag.putLongArray("m", trimmed);
+            if (dmg.recoverAtGameTime > 0L) {
+                tag.putLong("r", dmg.recoverAtGameTime);
+            }
+            if (dmg.scorchLevel > 0) {
+                tag.putInt("s", dmg.scorchLevel);
+            }
+            list.add(tag);
+        }
+        return list;
+    }
+
+    /**
+     * 从 {@link ListTag} 反序列化 {@link ChunkVoxelDamage}。
+     *
+     * @param list 序列化的条目列表
+     * @return 反序列化得到的区块微体素损伤对象
+     */
+    public static @NotNull ChunkVoxelDamage readFromNbt(@NotNull ListTag list) {
+        Long2ObjectOpenHashMap<BlockVoxelDamage> map = new Long2ObjectOpenHashMap<>(list.size());
+        for (int i = 0; i < list.size(); i++) {
+            CompoundTag tag = list.getCompound(i);
+            long[] trimmed = tag.getLongArray("m");
+            if (trimmed.length == 0) continue;
+            long[] fullMask = VoxelBitMath.expandToFull(trimmed);
+            int scorch = Math.max(0, Math.min(15, tag.getInt("s")));
+            BlockVoxelDamage dmg = new BlockVoxelDamage(
+                fullMask,
+                VoxelBitMath.countBits(fullMask),
+                1,
+                tag.getLong("r"),
+                VoxelHalfCollision.UNCHANGED,
+                scorch
+            );
+            map.put(tag.getLong("p"), dmg);
+        }
+        return new ChunkVoxelDamage(map);
+    }
+
+    /**
+     * 从区块根 NBT 中读取微体素损伤数据（不存在或为空时返回 {@code null}）。
+     *
+     * @param chunkTag 区块持久化根 NBT
+     * @return 非空 {@link ChunkVoxelDamage}，无损时返回 {@code null}
+     */
+    public static @Nullable ChunkVoxelDamage readFromChunkTag(@NotNull CompoundTag chunkTag) {
+        if (!chunkTag.contains(NBT_KEY, Tag.TAG_LIST)) return null;
+        ListTag list = chunkTag.getList(NBT_KEY, Tag.TAG_COMPOUND);
+        if (list.isEmpty()) return null;
+        ChunkVoxelDamage data = readFromNbt(list);
+        return data.isEmpty() ? null : data;
+    }
+
     private record SerializedEntry(long posKey, long[] carvedMask, long recoverAtGameTime, int scorchLevel) {
     }
 
@@ -109,8 +184,7 @@ public final class ChunkVoxelDamage {
     ));
 
     /**
-     * 区块微体素损伤 Attachment 的持久化编解码器（仅序列化非空位图、恢复时间戳与焦黑等级；
-     * 瞬态缓存 {@link #earliestRecoverAt} 与半格碰撞缓存不入盘，由加载阶段重建）。
+     * 区块微体素损伤的 {@link Codec} 编解码器（与 NBT 格式字段严格一致，供外部序列化与基准测试复用）。
      */
     public static final Codec<ChunkVoxelDamage> CODEC = ENTRY_CODEC.listOf().xmap(
         list -> {

@@ -671,8 +671,8 @@ public final class VoxelDamageMeshBuilder {
             vertices[off + 1] = Float.floatToRawIntBits(vy);
             vertices[off + 2] = Float.floatToRawIntBits(vz);
             vertices[off + 3] = abgr;
-            vertices[off + 4] = Float.floatToRawIntBits(sprite.getU(texU));
-            vertices[off + 5] = Float.floatToRawIntBits(sprite.getV(texV));
+            vertices[off + 4] = Float.floatToRawIntBits(sprite.getU(texU * 16.0));
+            vertices[off + 5] = Float.floatToRawIntBits(sprite.getV(texV * 16.0));
             vertices[off + 6] = 0;
             vertices[off + 7] = packedNormal;
         }

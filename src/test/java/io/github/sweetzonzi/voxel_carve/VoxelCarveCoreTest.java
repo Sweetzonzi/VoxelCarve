@@ -346,10 +346,10 @@ class VoxelCarveCoreTest {
         );
 
         FriendlyByteBuf buf = new FriendlyByteBuf(Unpooled.buffer());
-        SectionVoxelOpsPayload.STREAM_CODEC.encode(buf, original);
+        original.encode(buf);
         assertTrue(buf.readableBytes() < 350);
 
-        SectionVoxelOpsPayload decoded = SectionVoxelOpsPayload.STREAM_CODEC.decode(buf);
+        SectionVoxelOpsPayload decoded = SectionVoxelOpsPayload.decode(buf);
         assertEquals(original.sectionPos(), decoded.sectionPos());
         assertEquals(3, decoded.ops().size());
         SectionVoxelOpsPayload.Op.PerBlockSphere pbs = (SectionVoxelOpsPayload.Op.PerBlockSphere) decoded.ops().get(0);
@@ -505,8 +505,8 @@ class VoxelCarveCoreTest {
             List.of(new SectionVoxelDamagePayload.BlockEntry((short) 2748, hole, 13))
         );
         FriendlyByteBuf buf = new FriendlyByteBuf(Unpooled.buffer());
-        SectionVoxelDamagePayload.STREAM_CODEC.encode(buf, dmgPayload);
-        SectionVoxelDamagePayload decoded = SectionVoxelDamagePayload.STREAM_CODEC.decode(buf);
+        dmgPayload.encode(buf);
+        SectionVoxelDamagePayload decoded = SectionVoxelDamagePayload.decode(buf);
         assertEquals(2748, decoded.entries().get(0).localIndex() & 0xFFF);
         assertEquals(13, decoded.entries().get(0).scorchLevel());
 
@@ -621,9 +621,9 @@ class VoxelCarveCoreTest {
             List.of(new SectionVoxelOpsPayload.Op.RecoverGrow(indices, (byte) 1))
         );
         FriendlyByteBuf buf = new FriendlyByteBuf(Unpooled.buffer());
-        SectionVoxelOpsPayload.STREAM_CODEC.encode(buf, payload);
+        payload.encode(buf);
         assertTrue(buf.readableBytes() < 110, "40 块向心恢复原语应小于 110 字节，实际=" + buf.readableBytes());
-        SectionVoxelOpsPayload decoded = SectionVoxelOpsPayload.STREAM_CODEC.decode(buf);
+        SectionVoxelOpsPayload decoded = SectionVoxelOpsPayload.decode(buf);
         var rg = (SectionVoxelOpsPayload.Op.RecoverGrow) decoded.ops().get(0);
         assertEquals((byte) 1, rg.steps());
         assertArrayEquals(indices, rg.localIndices());

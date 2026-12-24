@@ -27,10 +27,10 @@ import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.SoundType;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.Vec3;
-import net.neoforged.bus.api.SubscribeEvent;
-import net.neoforged.neoforge.client.event.ClientTickEvent;
-import net.neoforged.neoforge.event.level.ChunkEvent;
-import net.neoforged.neoforge.event.level.LevelEvent;
+import net.minecraftforge.event.TickEvent;
+import net.minecraftforge.event.level.ChunkEvent;
+import net.minecraftforge.event.level.LevelEvent;
+import net.minecraftforge.eventbus.api.SubscribeEvent;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
@@ -721,7 +721,8 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
      * @param event 客户端 tick 结束事件
      */
     @SubscribeEvent
-    public void onClientTickPost(ClientTickEvent.Post event) {
+    public void onClientTickEnd(TickEvent.ClientTickEvent event) {
+        if (event.phase != TickEvent.Phase.END) return;
         tickCounter++;
         debrisParticlesThisTick = 0;
         VoxelHeatOverlayRenderer.INSTANCE.tickCoolingSmoke();

@@ -1,6 +1,5 @@
 package io.github.sweetzonzi.voxel_carve.core;
 
-import io.github.sweetzonzi.voxel_carve.VoxelCarve;
 import io.github.sweetzonzi.voxel_carve.api.VoxelBlockProvider;
 import io.github.sweetzonzi.voxel_carve.api.VoxelCarveProfile;
 import io.github.sweetzonzi.voxel_carve.api.VoxelCarveResult;
@@ -9,6 +8,7 @@ import io.github.sweetzonzi.voxel_carve.api.async.VoxelCarveOpMeta;
 import io.github.sweetzonzi.voxel_carve.api.async.VoxelDamageListener;
 import io.github.sweetzonzi.voxel_carve.network.SectionVoxelDamagePayload;
 import io.github.sweetzonzi.voxel_carve.network.SectionVoxelOpsPayload;
+import io.github.sweetzonzi.voxel_carve.network.VoxelCarveNetwork;
 import it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap;
 import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
@@ -18,6 +18,8 @@ import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import it.unimi.dsi.fastutil.objects.ObjectIterator;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.SectionPos;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.ListTag;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
@@ -30,8 +32,6 @@ import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
-import net.neoforged.neoforge.attachment.AttachmentType;
-import net.neoforged.neoforge.network.PacketDistributor;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
@@ -314,6 +314,13 @@ public final class LevelVoxelDamageManager {
     /** 本管理器绑定的服务端世界实例。 */
     public final ServerLevel level;
 
+    /** 已加载区块的微体素损伤表（仅主线程读写，键为 {@code ChunkPos.asLong(cx, cz)}）。 */
+    private final Long2ObjectOpenHashMap<ChunkVoxelDamage> chunkDamages = new Long2ObjectOpenHashMap<>();
+    /** 区块卸载时尚未落盘的微体素损伤暂存（在紧随其后的 {@code ChunkDataEvent.Save} 中消费并清除）。 */
+    private final Long2ObjectOpenHashMap<ChunkVoxelDamage> unloadedPendingSave = new Long2ObjectOpenHashMap<>();
+    /** 区块 IO 线程反序列化完成、等待 {@code ChunkEvent.Load} 移交主线程的暂存表。 */
+    private final ConcurrentHashMap<Long, ChunkVoxelDamage> pendingLoadedChunks = new ConcurrentHashMap<>();
+
     private final ConcurrentLinkedQueue<PendingBlockCarve> pendingDeltas = new ConcurrentLinkedQueue<>();
     private final ConcurrentLinkedQueue<AsyncPrimitiveCarve> pendingPrimitives = new ConcurrentLinkedQueue<>();
 
@@ -388,11 +395,8 @@ public final class LevelVoxelDamageManager {
      * @return 存在受损记录时返回 {@code true}
      */
     public boolean hasDamage(@NotNull BlockPos pos) {
-        LevelChunk chunk = getLoadedChunk(pos.getX() >> 4, pos.getZ() >> 4);
-        if (chunk == null) return false;
-        AttachmentType<ChunkVoxelDamage> type = VoxelCarve.CHUNK_VOXEL_DAMAGE.get();
-        if (!chunk.hasData(type)) return false;
-        return chunk.getData(type).entries.containsKey(pos.asLong());
+        ChunkVoxelDamage chunkDamage = chunkDamages.get(ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4));
+        return chunkDamage != null && chunkDamage.entries.containsKey(pos.asLong());
     }
 
     /**
@@ -402,11 +406,8 @@ public final class LevelVoxelDamageManager {
      * @return 受损记录；区块未加载或方块未受损时返回 {@code null}
      */
     public @Nullable BlockVoxelDamage getDamage(@NotNull BlockPos pos) {
-        LevelChunk chunk = getLoadedChunk(pos.getX() >> 4, pos.getZ() >> 4);
-        if (chunk == null) return null;
-        AttachmentType<ChunkVoxelDamage> type = VoxelCarve.CHUNK_VOXEL_DAMAGE.get();
-        if (!chunk.hasData(type)) return null;
-        return chunk.getData(type).entries.get(pos.asLong());
+        ChunkVoxelDamage chunkDamage = chunkDamages.get(ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4));
+        return chunkDamage != null ? chunkDamage.entries.get(pos.asLong()) : null;
     }
 
     /**
@@ -743,15 +744,16 @@ public final class LevelVoxelDamageManager {
      */
     public void clearBlock(@NotNull BlockPos pos) {
         if (!hasAnyDamagedBlocks()) return;
-        LevelChunk chunk = getLoadedChunk(pos.getX() >> 4, pos.getZ() >> 4);
-        if (chunk == null) return;
-        AttachmentType<ChunkVoxelDamage> attachmentType = VoxelCarve.CHUNK_VOXEL_DAMAGE.get();
-        if (!chunk.hasData(attachmentType)) return;
-        ChunkVoxelDamage chunkDamage = chunk.getData(attachmentType);
+        long chunkKey = ChunkPos.asLong(pos.getX() >> 4, pos.getZ() >> 4);
+        ChunkVoxelDamage chunkDamage = chunkDamages.get(chunkKey);
+        if (chunkDamage == null) return;
         BlockVoxelDamage removed = chunkDamage.entries.remove(pos.asLong());
         if (removed != null) {
             totalDamagedBlocks = Math.max(0, totalDamagedBlocks - 1);
-            chunk.setUnsaved(true);
+            LevelChunk chunk = getLoadedChunk(pos.getX() >> 4, pos.getZ() >> 4);
+            if (chunk != null) {
+                chunk.setUnsaved(true);
+            }
             SectionPos secPos = SectionPos.of(pos);
             notifyServerDamageChanged(secPos);
             if (removed.effectiveHalfMask >= 0) {
@@ -762,9 +764,10 @@ public final class LevelVoxelDamageManager {
             enqueueClientClear(pos);
             if (chunkDamage.entries.isEmpty()) {
                 chunkDamage.earliestRecoverAt = Long.MAX_VALUE;
-                activeRecoveryChunks.remove(chunk);
+                chunkDamages.remove(chunkKey);
+                if (chunk != null) activeRecoveryChunks.remove(chunk);
             } else if (removed.recoverAtGameTime > 0L && removed.recoverAtGameTime == chunkDamage.earliestRecoverAt) {
-                if (chunkDamage.recomputeEarliestRecoverAt() == Long.MAX_VALUE) {
+                if (chunkDamage.recomputeEarliestRecoverAt() == Long.MAX_VALUE && chunk != null) {
                     activeRecoveryChunks.remove(chunk);
                 }
             }
@@ -871,12 +874,8 @@ public final class LevelVoxelDamageManager {
      * @return Section 内局部索引到空洞位图副本的映射；无受损方块或区块未加载时返回 {@code null}
      */
     public @Nullable Int2ObjectOpenHashMap<long[]> copySectionHoleMasks(@NotNull SectionPos sectionPos) {
-        LevelChunk chunk = getLoadedChunk(sectionPos.x(), sectionPos.z());
-        if (chunk == null) return null;
-        AttachmentType<ChunkVoxelDamage> attachmentType = VoxelCarve.CHUNK_VOXEL_DAMAGE.get();
-        if (!chunk.hasData(attachmentType)) return null;
-        ChunkVoxelDamage chunkDamage = chunk.getData(attachmentType);
-        if (chunkDamage.entries.isEmpty()) return null;
+        ChunkVoxelDamage chunkDamage = chunkDamages.get(ChunkPos.asLong(sectionPos.x(), sectionPos.z()));
+        if (chunkDamage == null || chunkDamage.entries.isEmpty()) return null;
 
         int targetSectionY = sectionPos.y();
         Int2ObjectOpenHashMap<long[]> map = null;
@@ -901,12 +900,8 @@ public final class LevelVoxelDamageManager {
      */
     public @Nullable Int2IntOpenHashMap copySectionCollisionHalfMasks(@NotNull SectionPos sectionPos) {
         if (VoxelDamageSettings.halfVoxelCollisionThreshold() <= 0f) return null;
-        LevelChunk chunk = getLoadedChunk(sectionPos.x(), sectionPos.z());
-        if (chunk == null) return null;
-        AttachmentType<ChunkVoxelDamage> attachmentType = VoxelCarve.CHUNK_VOXEL_DAMAGE.get();
-        if (!chunk.hasData(attachmentType)) return null;
-        ChunkVoxelDamage chunkDamage = chunk.getData(attachmentType);
-        if (chunkDamage.entries.isEmpty()) return null;
+        ChunkVoxelDamage chunkDamage = chunkDamages.get(ChunkPos.asLong(sectionPos.x(), sectionPos.z()));
+        if (chunkDamage == null || chunkDamage.entries.isEmpty()) return null;
 
         int targetSectionY = sectionPos.y();
         Int2IntOpenHashMap map = null;
@@ -940,25 +935,22 @@ public final class LevelVoxelDamageManager {
                 SectionPos secPos = SectionPos.of(entry.getLongKey());
                 ArrayList<SectionVoxelOpsPayload.Op> rawOps = entry.getValue();
                 if (rawOps.isEmpty()) continue;
+                LevelChunk chunk = getLoadedChunk(secPos.x(), secPos.z());
+                if (chunk == null) continue;
                 List<SectionVoxelOpsPayload.Op> coalesced = coalesceClearOps(rawOps);
-                PacketDistributor.sendToPlayersTrackingChunk(
-                    level,
-                    new ChunkPos(secPos.x(), secPos.z()),
-                    new SectionVoxelOpsPayload(secPos, coalesced)
-                );
+                VoxelCarveNetwork.sendToTrackingChunk(chunk, new SectionVoxelOpsPayload(secPos, coalesced));
             }
             pendingOpsForClient.clear();
         }
 
         if (dirtyBlocksForClient.isEmpty()) return;
-        AttachmentType<ChunkVoxelDamage> attachmentType = VoxelCarve.CHUNK_VOXEL_DAMAGE.get();
         ObjectIterator<Long2ObjectMap.Entry<LongOpenHashSet>> secIt = dirtyBlocksForClient.long2ObjectEntrySet().fastIterator();
         while (secIt.hasNext()) {
             Long2ObjectMap.Entry<LongOpenHashSet> secEntry = secIt.next();
             SectionPos secPos = SectionPos.of(secEntry.getLongKey());
             LevelChunk chunk = getLoadedChunk(secPos.x(), secPos.z());
             if (chunk == null) continue;
-            ChunkVoxelDamage chunkDamage = chunk.hasData(attachmentType) ? chunk.getData(attachmentType) : null;
+            ChunkVoxelDamage chunkDamage = chunkDamages.get(ChunkPos.asLong(secPos.x(), secPos.z()));
 
             LongOpenHashSet posSet = secEntry.getValue();
             ArrayList<SectionVoxelDamagePayload.BlockEntry> entries = new ArrayList<>(posSet.size());
@@ -975,11 +967,7 @@ public final class LevelVoxelDamageManager {
                 entries.add(new SectionVoxelDamagePayload.BlockEntry(localIdx, mask, dmg != null ? dmg.scorchLevel : 0));
             }
             if (!entries.isEmpty()) {
-                PacketDistributor.sendToPlayersTrackingChunk(
-                    level,
-                    new ChunkPos(secPos.x(), secPos.z()),
-                    new SectionVoxelDamagePayload(secPos, entries)
-                );
+                VoxelCarveNetwork.sendToTrackingChunk(chunk, new SectionVoxelDamagePayload(secPos, entries));
             }
         }
         dirtyBlocksForClient.clear();
@@ -992,10 +980,8 @@ public final class LevelVoxelDamageManager {
      * @param player 目标服务端玩家
      */
     public void sendChunkToPlayer(@NotNull LevelChunk chunk, @NotNull ServerPlayer player) {
-        AttachmentType<ChunkVoxelDamage> attachmentType = VoxelCarve.CHUNK_VOXEL_DAMAGE.get();
-        if (!chunk.hasData(attachmentType)) return;
-        ChunkVoxelDamage chunkDamage = chunk.getData(attachmentType);
-        if (chunkDamage.entries.isEmpty()) return;
+        ChunkVoxelDamage chunkDamage = chunkDamages.get(chunk.getPos().toLong());
+        if (chunkDamage == null || chunkDamage.entries.isEmpty()) return;
 
         Long2ObjectOpenHashMap<ArrayList<SectionVoxelDamagePayload.BlockEntry>> bySection = new Long2ObjectOpenHashMap<>();
         ObjectIterator<Long2ObjectMap.Entry<BlockVoxelDamage>> it = chunkDamage.entries.long2ObjectEntrySet().fastIterator();
@@ -1022,10 +1008,52 @@ public final class LevelVoxelDamageManager {
             bySection.long2ObjectEntrySet().fastIterator();
         while (secIt.hasNext()) {
             Long2ObjectMap.Entry<ArrayList<SectionVoxelDamagePayload.BlockEntry>> secEntry = secIt.next();
-            PacketDistributor.sendToPlayer(
+            VoxelCarveNetwork.sendToPlayer(
                 player,
                 new SectionVoxelDamagePayload(SectionPos.of(secEntry.getLongKey()), secEntry.getValue())
             );
+        }
+    }
+
+    /**
+     * Forge {@code ChunkDataEvent.Load} 回调：从区块根 NBT 读取微体素损伤并暂存等待主线程 {@link #onChunkLoaded} 接管。
+     * <p>
+     * <b>线程安全：</b>可在区块 IO 线程安全调用。
+     *
+     * @param chunkPos 目标区块坐标
+     * @param data     区块持久化根 NBT
+     */
+    public void onChunkDataLoad(@NotNull ChunkPos chunkPos, @NotNull CompoundTag data) {
+        ChunkVoxelDamage loaded = ChunkVoxelDamage.readFromChunkTag(data);
+        if (loaded != null) {
+            pendingLoadedChunks.put(chunkPos.toLong(), loaded);
+        }
+    }
+
+    /**
+     * Forge {@code ChunkDataEvent.Save} 回调：将区块微体素损伤写入区块根 NBT（无损时移除旧键）。
+     * <p>
+     * 兼容 Forge 1.20.1 区块卸载时 {@code ChunkEvent.Unload} 先于 {@code ChunkDataEvent.Save} 触发的时序，
+     * 会同时检查卸载暂存表确保数据无损落盘。
+     *
+     * @param chunkPos 目标区块坐标
+     * @param data     区块持久化根 NBT
+     */
+    public void onChunkDataSave(@NotNull ChunkPos chunkPos, @NotNull CompoundTag data) {
+        long chunkKey = chunkPos.toLong();
+        ChunkVoxelDamage chunkDamage = chunkDamages.get(chunkKey);
+        if (chunkDamage == null) {
+            chunkDamage = unloadedPendingSave.remove(chunkKey);
+        }
+        if (chunkDamage == null || chunkDamage.isEmpty()) {
+            data.remove(ChunkVoxelDamage.NBT_KEY);
+            return;
+        }
+        ListTag list = chunkDamage.writeToNbt();
+        if (list.isEmpty()) {
+            data.remove(ChunkVoxelDamage.NBT_KEY);
+        } else {
+            data.put(ChunkVoxelDamage.NBT_KEY, list);
         }
     }
 
@@ -1037,10 +1065,21 @@ public final class LevelVoxelDamageManager {
      * @param chunk 刚完成加载的区块
      */
     public void onChunkLoaded(@NotNull LevelChunk chunk) {
-        AttachmentType<ChunkVoxelDamage> attachmentType = VoxelCarve.CHUNK_VOXEL_DAMAGE.get();
-        if (!chunk.hasData(attachmentType)) return;
-        ChunkVoxelDamage chunkDamage = chunk.getData(attachmentType);
-        if (chunkDamage.entries.isEmpty()) return;
+        long chunkKey = chunk.getPos().toLong();
+        unloadedPendingSave.remove(chunkKey);
+        ChunkVoxelDamage loaded = pendingLoadedChunks.remove(chunkKey);
+        ChunkVoxelDamage chunkDamage;
+        if (loaded != null) {
+            chunkDamages.put(chunkKey, loaded);
+            chunkDamage = loaded;
+        } else {
+            chunkDamage = chunkDamages.get(chunkKey);
+            if (chunkDamage == null) return;
+        }
+        if (chunkDamage.entries.isEmpty()) {
+            chunkDamages.remove(chunkKey);
+            return;
+        }
 
         float halfThreshold = VoxelDamageSettings.halfVoxelCollisionThreshold();
         ObjectIterator<Long2ObjectMap.Entry<BlockVoxelDamage>> it = chunkDamage.entries.long2ObjectEntrySet().fastIterator();
@@ -1059,10 +1098,14 @@ public final class LevelVoxelDamageManager {
                 reducedCollisionHalfMasks.put(posLong, entry.getValue().effectiveHalfMask);
             }
         }
+        if (chunkDamage.entries.isEmpty()) {
+            chunkDamages.remove(chunkKey);
+            return;
+        }
         totalDamagedBlocks += chunkDamage.entries.size();
 
         int recoveryTicks = VoxelDamageSettings.recoveryDelayTicks();
-        if (recoveryTicks > 0 && !chunkDamage.entries.isEmpty()) {
+        if (recoveryTicks > 0) {
             long now = level.getGameTime();
             for (BlockVoxelDamage dmg : chunkDamage.entries.values()) {
                 if (dmg.recoverAtGameTime <= 0L) {
@@ -1078,24 +1121,30 @@ public final class LevelVoxelDamageManager {
 
     /**
      * 区块卸载时扣减全局受损方块计数、清理并发半格碰撞索引并移出活跃恢复集合（仅主线程调用）。
+     * 若该区块带有脏标记，会将其损伤记录短暂移交 {@code unloadedPendingSave} 以供紧随其后的
+     * {@code ChunkDataEvent.Save} 无损写盘。
      *
      * @param chunk 即将卸载的区块
      */
     public void onChunkUnloaded(@NotNull LevelChunk chunk) {
-        AttachmentType<ChunkVoxelDamage> attachmentType = VoxelCarve.CHUNK_VOXEL_DAMAGE.get();
-        if (chunk.hasData(attachmentType)) {
-            Long2ObjectOpenHashMap<BlockVoxelDamage> entries = chunk.getData(attachmentType).entries;
-            int count = entries.size();
+        long chunkKey = chunk.getPos().toLong();
+        pendingLoadedChunks.remove(chunkKey);
+        ChunkVoxelDamage removed = chunkDamages.remove(chunkKey);
+        if (removed != null) {
+            int count = removed.entries.size();
             if (count > 0) {
                 totalDamagedBlocks = Math.max(0, totalDamagedBlocks - count);
                 if (!reducedCollisionHalfMasks.isEmpty()) {
-                    ObjectIterator<Long2ObjectMap.Entry<BlockVoxelDamage>> it = entries.long2ObjectEntrySet().fastIterator();
+                    ObjectIterator<Long2ObjectMap.Entry<BlockVoxelDamage>> it = removed.entries.long2ObjectEntrySet().fastIterator();
                     while (it.hasNext()) {
                         Long2ObjectMap.Entry<BlockVoxelDamage> e = it.next();
                         if (e.getValue().effectiveHalfMask >= 0) {
                             reducedCollisionHalfMasks.remove(e.getLongKey());
                         }
                     }
+                }
+                if (chunk.isUnsaved()) {
+                    unloadedPendingSave.put(chunkKey, removed);
                 }
             }
         }
@@ -1123,20 +1172,21 @@ public final class LevelVoxelDamageManager {
         if (now % cadence != 0L) return;
 
         float halfThreshold = settings.halfVoxelCollisionThreshold();
-        AttachmentType<ChunkVoxelDamage> attachmentType = VoxelCarve.CHUNK_VOXEL_DAMAGE.get();
 
         record DueBlock(long posLong, short localIdx, BlockVoxelDamage damage) {}
 
         Iterator<LevelChunk> chunkIt = activeRecoveryChunks.iterator();
         while (chunkIt.hasNext()) {
             LevelChunk chunk = chunkIt.next();
-            if (!chunk.hasData(attachmentType)) {
+            long chunkKey = chunk.getPos().toLong();
+            ChunkVoxelDamage chunkDamage = chunkDamages.get(chunkKey);
+            if (chunkDamage == null) {
                 chunkIt.remove();
                 continue;
             }
-            ChunkVoxelDamage chunkDamage = chunk.getData(attachmentType);
             if (chunkDamage.entries.isEmpty() || chunkDamage.earliestRecoverAt == Long.MAX_VALUE) {
                 chunkDamage.earliestRecoverAt = Long.MAX_VALUE;
+                if (chunkDamage.entries.isEmpty()) chunkDamages.remove(chunkKey);
                 chunkIt.remove();
                 continue;
             }
@@ -1363,8 +1413,12 @@ public final class LevelVoxelDamageManager {
         VoxelSolidMaskCache.Entry solidEntry = VoxelSolidMaskCache.get(state);
         if (solidEntry.solidCount <= 0) return 0;
 
-        AttachmentType<ChunkVoxelDamage> attachmentType = VoxelCarve.CHUNK_VOXEL_DAMAGE.get();
-        ChunkVoxelDamage chunkDamage = chunk.getData(attachmentType);
+        long chunkKey = chunk.getPos().toLong();
+        ChunkVoxelDamage chunkDamage = chunkDamages.get(chunkKey);
+        if (chunkDamage == null) {
+            chunkDamage = new ChunkVoxelDamage();
+            chunkDamages.put(chunkKey, chunkDamage);
+        }
         long posKey = pos.asLong();
         BlockVoxelDamage blockDamage = chunkDamage.entries.get(posKey);
         boolean newlyInserted = false;
@@ -1386,6 +1440,7 @@ public final class LevelVoxelDamageManager {
             if (blockDamage.isEmpty()) {
                 chunkDamage.entries.remove(posKey);
                 if (newlyInserted) totalDamagedBlocks = Math.max(0, totalDamagedBlocks - 1);
+                if (chunkDamage.entries.isEmpty()) chunkDamages.remove(chunkKey);
             }
             return 0;
         }
@@ -1403,6 +1458,7 @@ public final class LevelVoxelDamageManager {
                 }
                 if (chunkDamage.entries.isEmpty()) {
                     chunkDamage.earliestRecoverAt = Long.MAX_VALUE;
+                    chunkDamages.remove(chunkKey);
                     activeRecoveryChunks.remove(chunk);
                 } else if (removed.recoverAtGameTime > 0L && removed.recoverAtGameTime == chunkDamage.earliestRecoverAt) {
                     if (chunkDamage.recomputeEarliestRecoverAt() == Long.MAX_VALUE) {
@@ -1559,9 +1615,8 @@ public final class LevelVoxelDamageManager {
     }
 
     private @Nullable BlockVoxelDamage getExistingDamage(LevelChunk chunk, long posKey) {
-        AttachmentType<ChunkVoxelDamage> attachmentType = VoxelCarve.CHUNK_VOXEL_DAMAGE.get();
-        if (!chunk.hasData(attachmentType)) return null;
-        return chunk.getData(attachmentType).entries.get(posKey);
+        ChunkVoxelDamage chunkDamage = chunkDamages.get(chunk.getPos().toLong());
+        return chunkDamage != null ? chunkDamage.entries.get(posKey) : null;
     }
 
     private void markDirtyBlock(BlockPos pos) {
@@ -1634,8 +1689,7 @@ public final class LevelVoxelDamageManager {
                 cachedChunkZ = cz;
                 LevelChunk chunk = manager.getLoadedChunk(cx, cz);
                 cachedChunk = chunk;
-                AttachmentType<ChunkVoxelDamage> type = VoxelCarve.CHUNK_VOXEL_DAMAGE.get();
-                cachedChunkDamage = (chunk != null && chunk.hasData(type)) ? chunk.getData(type) : null;
+                cachedChunkDamage = chunk != null ? manager.chunkDamages.get(ChunkPos.asLong(cx, cz)) : null;
             }
             return cachedChunk;
         }

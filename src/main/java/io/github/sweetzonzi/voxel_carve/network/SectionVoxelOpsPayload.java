@@ -1,19 +1,16 @@
 package io.github.sweetzonzi.voxel_carve.network;
 
-import io.github.sweetzonzi.voxel_carve.VoxelCarve;
 import io.github.sweetzonzi.voxel_carve.core.VoxelBitMath;
 import net.minecraft.core.SectionPos;
 import net.minecraft.network.FriendlyByteBuf;
-import net.minecraft.network.codec.StreamCodec;
-import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
-import net.minecraft.resources.ResourceLocation;
-import net.neoforged.neoforge.network.handling.IPayloadContext;
+import net.minecraftforge.network.NetworkEvent;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 /**
  * 按 Section 批量下发的确定性微体素雕刻/恢复原语包（服务端 → 客户端实时同步）。
@@ -30,7 +27,7 @@ import java.util.function.Consumer;
 public record SectionVoxelOpsPayload(
     @NotNull SectionPos sectionPos,
     @NotNull List<Op> ops
-) implements CustomPacketPayload {
+) {
 
     /**
      * 单个 Section 级确定性微体素同步操作原语。
@@ -170,140 +167,142 @@ public record SectionVoxelOpsPayload(
     }
 
     /**
-     * NeoForge 网络载荷接收入口：将确定性原语重放派发到客户端主线程执行。
-     * <p>
-     * <b>调用线程：</b>Netty 网络线程（内部通过 {@link IPayloadContext#enqueueWork(Runnable)} 切回客户端主线程）。
+     * 将本载荷编码写入二进制网络缓冲（Netty 线程安全、无状态）。
      *
-     * @param payload 解码后的载荷实例
-     * @param context NeoForge 载荷上下文
+     * @param buf 目标网络字节缓冲
      */
-    public static void handleInClient(SectionVoxelOpsPayload payload, IPayloadContext context) {
+    public void encode(@NotNull FriendlyByteBuf buf) {
+        buf.writeVarInt(sectionPos.x());
+        buf.writeVarInt(sectionPos.y());
+        buf.writeVarInt(sectionPos.z());
+        buf.writeVarInt(ops.size());
+        for (Op op : ops) {
+            if (op instanceof Op.ClearBlocks cb) {
+                buf.writeByte(KIND_CLEAR);
+                buf.writeVarInt(cb.localIndices.length);
+                for (short idx : cb.localIndices) buf.writeShort(idx);
+            } else if (op instanceof Op.PerBlockSphere s) {
+                buf.writeByte(KIND_PER_BLOCK_SPHERE);
+                buf.writeDouble(s.originX);
+                buf.writeDouble(s.originY);
+                buf.writeDouble(s.originZ);
+                buf.writeFloat(s.roughness);
+                buf.writeInt(s.seed);
+                buf.writeByte(s.styleByte);
+                int n = Math.min(s.localIndices.length, s.quantizedRadii.length);
+                buf.writeVarInt(n);
+                for (int i = 0; i < n; i++) {
+                    buf.writeShort(s.localIndices[i]);
+                    buf.writeShort(s.quantizedRadii[i]);
+                }
+            } else if (op instanceof Op.ConeCarve c) {
+                buf.writeByte(KIND_CONE);
+                buf.writeDouble(c.startX);
+                buf.writeDouble(c.startY);
+                buf.writeDouble(c.startZ);
+                buf.writeDouble(c.endX);
+                buf.writeDouble(c.endY);
+                buf.writeDouble(c.endZ);
+                buf.writeFloat(c.startRadius);
+                buf.writeFloat(c.endRadius);
+                buf.writeFloat(c.roughness);
+                buf.writeInt(c.seed);
+                buf.writeByte(c.styleByte);
+                buf.writeVarInt(c.localIndices.length);
+                for (short idx : c.localIndices) buf.writeShort(idx);
+            } else if (op instanceof Op.RecoverGrow rg) {
+                buf.writeByte(KIND_RECOVER_GROW);
+                buf.writeByte(rg.steps);
+                buf.writeVarInt(rg.localIndices.length);
+                for (short idx : rg.localIndices) buf.writeShort(idx);
+            }
+        }
+    }
+
+    /**
+     * 从二进制网络缓冲解码 {@link SectionVoxelOpsPayload}（Netty 线程安全、无状态）。
+     *
+     * @param buf 源网络字节缓冲
+     * @return 解码后的操作原语载荷实例
+     */
+    public static @NotNull SectionVoxelOpsPayload decode(@NotNull FriendlyByteBuf buf) {
+        int sx = buf.readVarInt();
+        int sy = buf.readVarInt();
+        int sz = buf.readVarInt();
+        int opCount = Math.max(0, Math.min(4096, buf.readVarInt()));
+        List<Op> ops = new ArrayList<>(opCount);
+        for (int k = 0; k < opCount; k++) {
+            int kind = buf.readUnsignedByte();
+            switch (kind) {
+                case KIND_CLEAR -> {
+                    int n = Math.max(0, Math.min(VoxelBitMath.VOXEL_COUNT, buf.readVarInt()));
+                    short[] indices = new short[n];
+                    for (int i = 0; i < n; i++) indices[i] = buf.readShort();
+                    ops.add(new Op.ClearBlocks(indices));
+                }
+                case KIND_PER_BLOCK_SPHERE -> {
+                    double ox = buf.readDouble();
+                    double oy = buf.readDouble();
+                    double oz = buf.readDouble();
+                    float roughness = buf.readFloat();
+                    int seed = buf.readInt();
+                    byte styleByte = buf.readByte();
+                    int n = Math.max(0, Math.min(VoxelBitMath.VOXEL_COUNT, buf.readVarInt()));
+                    short[] indices = new short[n];
+                    short[] radii = new short[n];
+                    for (int i = 0; i < n; i++) {
+                        indices[i] = buf.readShort();
+                        radii[i] = buf.readShort();
+                    }
+                    ops.add(new Op.PerBlockSphere(ox, oy, oz, roughness, seed, indices, radii, styleByte));
+                }
+                case KIND_CONE -> {
+                    double sxp = buf.readDouble();
+                    double syp = buf.readDouble();
+                    double szp = buf.readDouble();
+                    double exp = buf.readDouble();
+                    double eyp = buf.readDouble();
+                    double ezp = buf.readDouble();
+                    float sr = buf.readFloat();
+                    float er = buf.readFloat();
+                    float roughness = buf.readFloat();
+                    int seed = buf.readInt();
+                    byte styleByte = buf.readByte();
+                    int n = Math.max(0, Math.min(VoxelBitMath.VOXEL_COUNT, buf.readVarInt()));
+                    short[] indices = new short[n];
+                    for (int i = 0; i < n; i++) indices[i] = buf.readShort();
+                    ops.add(new Op.ConeCarve(sxp, syp, szp, exp, eyp, ezp, sr, er, roughness, seed, indices, styleByte));
+                }
+                case KIND_RECOVER_GROW -> {
+                    byte steps = buf.readByte();
+                    int n = Math.max(0, Math.min(VoxelBitMath.VOXEL_COUNT, buf.readVarInt()));
+                    short[] indices = new short[n];
+                    for (int i = 0; i < n; i++) indices[i] = buf.readShort();
+                    ops.add(new Op.RecoverGrow(indices, steps));
+                }
+                default -> {
+                }
+            }
+        }
+        return new SectionVoxelOpsPayload(SectionPos.of(sx, sy, sz), ops);
+    }
+
+    /**
+     * Forge 网络载荷接收入口：将确定性原语重放派发到客户端主线程执行。
+     * <p>
+     * <b>调用线程：</b>Netty 网络线程（内部通过 {@link NetworkEvent.Context#enqueueWork(Runnable)} 切回客户端主线程）。
+     *
+     * @param payload         解码后的载荷实例
+     * @param contextSupplier Forge 网络事件上下文提供器
+     */
+    public static void handleInClient(SectionVoxelOpsPayload payload, Supplier<NetworkEvent.Context> contextSupplier) {
+        NetworkEvent.Context context = contextSupplier.get();
         context.enqueueWork(() -> {
             Consumer<SectionVoxelOpsPayload> handler = clientHandler;
             if (handler != null) {
                 handler.accept(payload);
             }
         });
-    }
-
-    /** {@code SectionVoxelOpsPayload} 的二进制流编解码器（Netty 线程安全、无状态）。 */
-    public static final StreamCodec<FriendlyByteBuf, SectionVoxelOpsPayload> STREAM_CODEC = StreamCodec.of(
-        (buf, payload) -> {
-            buf.writeVarInt(payload.sectionPos.x());
-            buf.writeVarInt(payload.sectionPos.y());
-            buf.writeVarInt(payload.sectionPos.z());
-            buf.writeVarInt(payload.ops.size());
-            for (Op op : payload.ops) {
-                if (op instanceof Op.ClearBlocks cb) {
-                    buf.writeByte(KIND_CLEAR);
-                    buf.writeVarInt(cb.localIndices.length);
-                    for (short idx : cb.localIndices) buf.writeShort(idx);
-                } else if (op instanceof Op.PerBlockSphere s) {
-                    buf.writeByte(KIND_PER_BLOCK_SPHERE);
-                    buf.writeDouble(s.originX);
-                    buf.writeDouble(s.originY);
-                    buf.writeDouble(s.originZ);
-                    buf.writeFloat(s.roughness);
-                    buf.writeInt(s.seed);
-                    buf.writeByte(s.styleByte);
-                    int n = Math.min(s.localIndices.length, s.quantizedRadii.length);
-                    buf.writeVarInt(n);
-                    for (int i = 0; i < n; i++) {
-                        buf.writeShort(s.localIndices[i]);
-                        buf.writeShort(s.quantizedRadii[i]);
-                    }
-                } else if (op instanceof Op.ConeCarve c) {
-                    buf.writeByte(KIND_CONE);
-                    buf.writeDouble(c.startX);
-                    buf.writeDouble(c.startY);
-                    buf.writeDouble(c.startZ);
-                    buf.writeDouble(c.endX);
-                    buf.writeDouble(c.endY);
-                    buf.writeDouble(c.endZ);
-                    buf.writeFloat(c.startRadius);
-                    buf.writeFloat(c.endRadius);
-                    buf.writeFloat(c.roughness);
-                    buf.writeInt(c.seed);
-                    buf.writeByte(c.styleByte);
-                    buf.writeVarInt(c.localIndices.length);
-                    for (short idx : c.localIndices) buf.writeShort(idx);
-                } else if (op instanceof Op.RecoverGrow rg) {
-                    buf.writeByte(KIND_RECOVER_GROW);
-                    buf.writeByte(rg.steps);
-                    buf.writeVarInt(rg.localIndices.length);
-                    for (short idx : rg.localIndices) buf.writeShort(idx);
-                }
-            }
-        },
-        buf -> {
-            int sx = buf.readVarInt();
-            int sy = buf.readVarInt();
-            int sz = buf.readVarInt();
-            int opCount = Math.max(0, Math.min(4096, buf.readVarInt()));
-            List<Op> ops = new ArrayList<>(opCount);
-            for (int k = 0; k < opCount; k++) {
-                int kind = buf.readUnsignedByte();
-                switch (kind) {
-                    case KIND_CLEAR -> {
-                        int n = Math.max(0, Math.min(VoxelBitMath.VOXEL_COUNT, buf.readVarInt()));
-                        short[] indices = new short[n];
-                        for (int i = 0; i < n; i++) indices[i] = buf.readShort();
-                        ops.add(new Op.ClearBlocks(indices));
-                    }
-                    case KIND_PER_BLOCK_SPHERE -> {
-                        double ox = buf.readDouble();
-                        double oy = buf.readDouble();
-                        double oz = buf.readDouble();
-                        float roughness = buf.readFloat();
-                        int seed = buf.readInt();
-                        byte styleByte = buf.readByte();
-                        int n = Math.max(0, Math.min(VoxelBitMath.VOXEL_COUNT, buf.readVarInt()));
-                        short[] indices = new short[n];
-                        short[] radii = new short[n];
-                        for (int i = 0; i < n; i++) {
-                            indices[i] = buf.readShort();
-                            radii[i] = buf.readShort();
-                        }
-                        ops.add(new Op.PerBlockSphere(ox, oy, oz, roughness, seed, indices, radii, styleByte));
-                    }
-                    case KIND_CONE -> {
-                        double sxp = buf.readDouble();
-                        double syp = buf.readDouble();
-                        double szp = buf.readDouble();
-                        double exp = buf.readDouble();
-                        double eyp = buf.readDouble();
-                        double ezp = buf.readDouble();
-                        float sr = buf.readFloat();
-                        float er = buf.readFloat();
-                        float roughness = buf.readFloat();
-                        int seed = buf.readInt();
-                        byte styleByte = buf.readByte();
-                        int n = Math.max(0, Math.min(VoxelBitMath.VOXEL_COUNT, buf.readVarInt()));
-                        short[] indices = new short[n];
-                        for (int i = 0; i < n; i++) indices[i] = buf.readShort();
-                        ops.add(new Op.ConeCarve(sxp, syp, szp, exp, eyp, ezp, sr, er, roughness, seed, indices, styleByte));
-                    }
-                    case KIND_RECOVER_GROW -> {
-                        byte steps = buf.readByte();
-                        int n = Math.max(0, Math.min(VoxelBitMath.VOXEL_COUNT, buf.readVarInt()));
-                        short[] indices = new short[n];
-                        for (int i = 0; i < n; i++) indices[i] = buf.readShort();
-                        ops.add(new Op.RecoverGrow(indices, steps));
-                    }
-                    default -> {
-                    }
-                }
-            }
-            return new SectionVoxelOpsPayload(SectionPos.of(sx, sy, sz), ops);
-        }
-    );
-
-    /** 网络载荷唯一类型标识（{@code voxel_carve:section_voxel_ops}）。 */
-    public static final CustomPacketPayload.Type<SectionVoxelOpsPayload> TYPE =
-        new CustomPacketPayload.Type<>(ResourceLocation.fromNamespaceAndPath(VoxelCarve.MOD_ID, "section_voxel_ops"));
-
-    @Override
-    public @NotNull CustomPacketPayload.Type<? extends CustomPacketPayload> type() {
-        return TYPE;
+        context.setPacketHandled(true);
     }
 }

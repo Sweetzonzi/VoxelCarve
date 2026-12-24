@@ -2,7 +2,7 @@ plugins {
     id 'java-library'
     id 'maven-publish'
     id 'idea'
-    id 'net.neoforged.moddev' version '2.0.141'
+    id 'net.neoforged.moddev.legacyforge' version '2.0.91'
 }
 
 version = mod_version
@@ -11,35 +11,44 @@ group = mod_group_id
 repositories {
     mavenLocal()
     mavenCentral()
+    maven {
+        url = 'https://maven.neoforged.net/releases'
+    }
 }
 
 base {
-    archivesName = "${mod_id}-${minecraft_version}-neoforge"
+    archivesName = "${mod_id}-${minecraft_version}-forge"
 }
 
-java.toolchain.languageVersion = JavaLanguageVersion.of(21)
+java.toolchain.languageVersion = JavaLanguageVersion.of(17)
 
-neoForge {
-    version = project.neo_version
+legacyForge {
+    version = "${minecraft_version}-${forge_version}"
+
+    parchment {
+        minecraftVersion = project.parchment_minecraft_version
+        mappingsVersion = project.parchment_mappings_version
+    }
 
     runs {
         client {
             client()
-            systemProperty 'neoforge.enabledGameTestNamespaces', project.mod_id
+            systemProperty 'forge.enabledGameTestNamespaces', project.mod_id
         }
 
         server {
             server()
             programArgument '--nogui'
-            systemProperty 'neoforge.enabledGameTestNamespaces', project.mod_id
+            systemProperty 'forge.enabledGameTestNamespaces', project.mod_id
         }
 
         gameTestServer {
             type = "gameTestServer"
-            systemProperty 'neoforge.enabledGameTestNamespaces', project.mod_id
+            systemProperty 'forge.enabledGameTestNamespaces', project.mod_id
         }
 
         configureEach {
+            gameDirectory = project.file('run')
             systemProperty 'forge.logging.markers', 'REGISTRIES'
             logLevel = org.slf4j.event.Level.DEBUG
         }
@@ -50,16 +59,25 @@ neoForge {
             sourceSet(sourceSets.main)
         }
     }
-
-    unitTest {
-        enable()
-        testedMod = mods."${mod_id}"
-    }
 }
 
 sourceSets.main.resources { srcDir 'src/generated/resources' }
 
+sourceSets.test {
+    compileClasspath += sourceSets.main.compileClasspath
+    runtimeClasspath += sourceSets.main.runtimeClasspath
+}
+
+mixin {
+    add sourceSets.main, "${mod_id}.refmap.json"
+    config "${mod_id}.mixins.json"
+}
+
 dependencies {
+    compileOnly 'org.jetbrains:annotations:24.1.0'
+    annotationProcessor 'org.spongepowered:mixin:0.8.5:processor'
+
+    testCompileOnly 'org.jetbrains:annotations:24.1.0'
     testImplementation 'org.junit.jupiter:junit-jupiter:5.10.2'
     testRuntimeOnly 'org.junit.platform:junit-platform-launcher:1.10.2'
 }
@@ -74,16 +92,11 @@ tasks.named('test', Test) {
 tasks.register('benchmark', Test) {
     group = 'verification'
     description = 'Run warmed-up CPU, allocation, chunk NBT storage, and network bandwidth benchmarks'
-    dependsOn tasks.named('prepareNeoForgeTestFiles')
     def unitTest = tasks.named('test', Test).get()
     testClassesDirs = unitTest.testClassesDirs
     classpath = unitTest.classpath
     javaLauncher = javaToolchains.launcherFor(java.toolchain)
     workingDir = unitTest.workingDir
-    systemProperties unitTest.systemProperties
-    jvmArgs unitTest.jvmArgs
-    jvmArgumentProviders.addAll(unitTest.jvmArgumentProviders)
-    environment unitTest.environment
     useJUnitPlatform {
         includeTags 'benchmark'
     }
@@ -91,6 +104,16 @@ tasks.register('benchmark', Test) {
         showStandardStreams = true
     }
     outputs.upToDateWhen { false }
+}
+
+// Forge 1.20.1 的 GameTest 从运行目录的 gameteststructures/*.snbt 读取结构模板
+def prepareGameTestStructures = tasks.register('prepareGameTestStructures', Copy) {
+    from 'src/main/resources/data/voxel_carve/gameteststructures'
+    into layout.projectDirectory.dir('run/gameteststructures')
+}
+
+tasks.named('runGameTestServer') {
+    dependsOn prepareGameTestStructures
 }
 
 tasks.withType(JavaCompile).configureEach {
@@ -104,20 +127,36 @@ tasks.named('javadoc', Javadoc) {
     exclude 'io/github/sweetzonzi/voxel_carve/gametest/**'
 }
 
-// GameTest 用例类不打包进发布产物，并将根目录 LICENSE 随 JAR 分发
+// GameTest 用例类不打包进发布产物，并将根目录 LICENSE 与 MixinConfigs 清单随 JAR 分发
 tasks.withType(Jar).configureEach {
     exclude 'io/github/sweetzonzi/voxel_carve/gametest/**'
+    exclude 'data/voxel_carve/gameteststructures/**'
     from('LICENSE') {
         into 'META-INF'
     }
 }
 
+tasks.named('jar', Jar) {
+    manifest {
+        attributes([
+                'Specification-Title'   : mod_id,
+                'Specification-Vendor'  : mod_authors,
+                'Specification-Version' : '1',
+                'Implementation-Title'  : project.name,
+                'Implementation-Version': project.version,
+                'Implementation-Vendor' : mod_authors,
+                'MixinConfigs'          : "${mod_id}.mixins.json"
+        ])
+    }
+}
+
 var generateModMetadata = tasks.register("generateModMetadata", ProcessResources) {
+    filteringCharset = 'UTF-8'
     var replaceProperties = [
             minecraft_version      : minecraft_version,
             minecraft_version_range: minecraft_version_range,
-            neo_version            : neo_version,
-            neo_version_range      : neo_version_range,
+            forge_version          : forge_version,
+            forge_version_range    : forge_version_range,
             loader_version_range   : loader_version_range,
             mod_id                 : mod_id,
             mod_name               : mod_name,
@@ -133,7 +172,7 @@ var generateModMetadata = tasks.register("generateModMetadata", ProcessResources
 }
 
 sourceSets.main.resources.srcDir generateModMetadata
-neoForge.ideSyncTask generateModMetadata
+legacyForge.ideSyncTask generateModMetadata
 
 apply from: 'publish.gradle'
 
