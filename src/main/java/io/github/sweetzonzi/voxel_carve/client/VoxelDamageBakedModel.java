@@ -37,19 +37,23 @@ public final class VoxelDamageBakedModel extends BakedModelWrapper<BakedModel> {
         /** 需补绘的原本被邻块剔除的外表面位掩码（bit {@code dir.get3DDataValue()}）。 */
         public final int revealedFaceBits;
         public final int scorchLevel;
+        /** 6-bit 未受损实心邻块掩码（bit {@code dir.get3DDataValue()}），用于内壁焦黑的切向边缘羽化。 */
+        public final int cleanNeighborMask;
 
         public DamageData(
             @Nullable long[] holes,
             int version,
             @Nullable long[] solid,
             int revealedFaceBits,
-            int scorchLevel
+            int scorchLevel,
+            int cleanNeighborMask
         ) {
             this.holes = holes;
             this.version = version;
             this.solid = solid;
             this.revealedFaceBits = revealedFaceBits;
             this.scorchLevel = scorchLevel;
+            this.cleanNeighborMask = cleanNeighborMask;
         }
     }
 
@@ -90,13 +94,27 @@ public final class VoxelDamageBakedModel extends BakedModelWrapper<BakedModel> {
         }
         if (self == null && revealedBits == 0) return base;
 
+        int cleanNeighborMask = 0;
+        if (self != null && self.scorchLevel > 0) {
+            BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
+            for (int dirIdx = 0; dirIdx < BY_3D_DATA.length; dirIdx++) {
+                if ((candidateBits & (1 << dirIdx)) != 0) continue;
+                cursor.setWithOffset(pos, BY_3D_DATA[dirIdx]);
+                BlockState nb = level.getBlockState(cursor);
+                if (!nb.isAir() && !nb.canBeReplaced()) {
+                    cleanNeighborMask |= (1 << dirIdx);
+                }
+            }
+        }
+
         long[] solid = self != null ? VoxelSolidMaskCache.getMask(state) : null;
         DamageData payload = new DamageData(
             self != null ? self.holes : null,
             self != null ? self.version : 0,
             solid,
             revealedBits,
-            self != null ? self.scorchLevel : 0
+            self != null ? self.scorchLevel : 0,
+            cleanNeighborMask
         );
         return base.derive().with(DAMAGE_PROPERTY, payload).build();
     }
@@ -121,7 +139,8 @@ public final class VoxelDamageBakedModel extends BakedModelWrapper<BakedModel> {
                 damage.revealedFaceBits,
                 side != null ? side.ordinal() : -1,
                 renderType,
-                damage.scorchLevel
+                damage.scorchLevel,
+                damage.cleanNeighborMask
             );
             List<BakedQuad> cached = VoxelDamageMeshBuilder.getCachedQuads(cacheKey);
             if (cached != null) return cached;
@@ -141,7 +160,9 @@ public final class VoxelDamageBakedModel extends BakedModelWrapper<BakedModel> {
             }
             if (damage.holes != null && damage.solid != null && isPrimaryLayer(state, random, extraData, renderType)) {
                 TextureAtlasSprite sprite = originalModel.getParticleIcon(extraData);
-                VoxelDamageMeshBuilder.buildInteriorWalls(damage.solid, damage.holes, sprite, -1, built, scorch);
+                VoxelDamageMeshBuilder.buildInteriorWalls(
+                    damage.solid, damage.holes, sprite, -1, built, scorch, damage.cleanNeighborMask
+                );
             }
         }
 

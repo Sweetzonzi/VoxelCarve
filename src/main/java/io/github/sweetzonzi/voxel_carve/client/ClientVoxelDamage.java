@@ -3,9 +3,8 @@ package io.github.sweetzonzi.voxel_carve.client;
 import io.github.sweetzonzi.voxel_carve.api.VoxelCarveProfile;
 import io.github.sweetzonzi.voxel_carve.core.LevelVoxelDamageManager;
 import io.github.sweetzonzi.voxel_carve.core.VoxelBitMath;
-import io.github.sweetzonzi.voxel_carve.core.VoxelCarveMath;
 import io.github.sweetzonzi.voxel_carve.core.VoxelDamageSettings;
-import io.github.sweetzonzi.voxel_carve.core.VoxelFloatingPruner;
+import io.github.sweetzonzi.voxel_carve.network.VoxelCarveReplay;
 import io.github.sweetzonzi.voxel_carve.core.VoxelHalfCollision;
 import io.github.sweetzonzi.voxel_carve.core.VoxelRecoveryGrower;
 import io.github.sweetzonzi.voxel_carve.core.VoxelSolidMaskCache;
@@ -342,14 +341,10 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
                 if (anyCollisionChanged) {
                     LevelVoxelDamageManager.notifyClientCollisionChanged(level, secPos);
                 }
-            } else if (op instanceof SectionVoxelOpsPayload.Op.PerBlockSphere s) {
-                Vec3 origin = new Vec3(s.originX(), s.originY(), s.originZ());
-                int scorchLevel = VoxelCarveProfile.unpackScorchLevel(s.styleByte());
+            } else if (op instanceof SectionVoxelOpsPayload.Op.Carve s) {
+                VoxelCarveReplay replay = new VoxelCarveReplay(s);
                 float heat = VoxelCarveProfile.unpackHeat(s.styleByte());
-                VoxelCarveProfile profile = VoxelCarveProfile.rough(s.roughness(), s.seed());
-                int n = Math.min(s.localIndices().length, s.quantizedRadii().length);
-                int[] carvedLocalIndices = new int[n];
-                int carvedCount = 0;
+                int n = s.localIndices().length;
                 int[] heatLocalIndices = heat > 0.03f ? new int[n] : null;
                 long[][] heatDeltas = heat > 0.03f ? new long[n][] : null;
                 int heatCount = 0;
@@ -359,8 +354,6 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
 
                 for (int i = 0; i < n; i++) {
                     int localIdx = s.localIndices()[i] & 0xFFF;
-                    float radius = VoxelBitMath.dequantizeRadius(s.quantizedRadii()[i]);
-                    if (radius <= 0f) continue;
                     mutablePos.set(
                         baseX + (localIdx & 15),
                         baseY + ((localIdx >>> 4) & 15),
@@ -372,13 +365,11 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
                     if (solidEntry.solidCount <= 0) continue;
                     ConcurrentHashMap<Integer, ClientBlockDamage> curSec = sections.get(secLong);
                     ClientBlockDamage existing = curSec != null ? curSec.get(localIdx) : null;
-                    long[] delta = VoxelCarveMath.computeSphereDelta(
-                        mutablePos, solidEntry.mask, existing != null ? existing.holes : null, null, origin, radius, profile
-                    );
+                    long[] delta = replay.delta(i, mutablePos, solidEntry.mask, existing != null ? existing.holes : null);
                     if (delta == null) continue;
                     int newlyCarved = VoxelBitMath.countBits(delta);
-                    applyClientDelta(secLong, localIdx, mutablePos, solidEntry, existing, delta, halfThreshold, scorchLevel);
-                    carvedLocalIndices[carvedCount++] = localIdx;
+                    int blockScorch = replay.scorchLevelFor(mutablePos);
+                    applyClientDelta(secLong, localIdx, mutablePos, solidEntry, existing, delta, halfThreshold, blockScorch);
                     if (heatLocalIndices != null) {
                         heatLocalIndices[heatCount] = localIdx;
                         heatDeltas[heatCount] = delta;
@@ -387,9 +378,10 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
 
                     if (newlyCarved > 0) {
                         batchCarved += newlyCarved;
-                        double fxX = clamp(s.originX(), mutablePos.getX(), mutablePos.getX() + 1.0);
-                        double fxY = clamp(s.originY(), mutablePos.getY(), mutablePos.getY() + 1.0);
-                        double fxZ = clamp(s.originZ(), mutablePos.getZ(), mutablePos.getZ() + 1.0);
+                        Vec3 origin = replay.effectCenter(mutablePos);
+                        double fxX = clamp(origin.x, mutablePos.getX(), mutablePos.getX() + 1.0);
+                        double fxY = clamp(origin.y, mutablePos.getY(), mutablePos.getY() + 1.0);
+                        double fxZ = clamp(origin.z, mutablePos.getZ(), mutablePos.getZ() + 1.0);
                         spawnDebrisParticles(mc, level, state, fxX, fxY, fxZ, newlyCarved);
                         if (newlyCarved > bestCarved) {
                             bestCarved = newlyCarved;
@@ -398,73 +390,6 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
                         }
                     }
                 }
-                pruneClientBatch(level, secLong, baseX, baseY, baseZ, carvedLocalIndices, carvedCount, mutablePos, halfThreshold);
-                if (heatCount > 0) {
-                    emitHeatPatches(level, secLong, baseX, baseY, baseZ, heatLocalIndices, heatDeltas, heatCount, heat, mutablePos);
-                }
-                if (bestState != null && batchCarved > 0) {
-                    playCarveSound(mc, level, bestState, bestX, bestY, bestZ, batchCarved);
-                }
-            } else if (op instanceof SectionVoxelOpsPayload.Op.ConeCarve c) {
-                Vec3 start = new Vec3(c.startX(), c.startY(), c.startZ());
-                Vec3 end = new Vec3(c.endX(), c.endY(), c.endZ());
-                double midX = (c.startX() + c.endX()) * 0.5;
-                double midY = (c.startY() + c.endY()) * 0.5;
-                double midZ = (c.startZ() + c.endZ()) * 0.5;
-                int scorchLevel = VoxelCarveProfile.unpackScorchLevel(c.styleByte());
-                float heat = VoxelCarveProfile.unpackHeat(c.styleByte());
-                VoxelCarveProfile profile = VoxelCarveProfile.rough(c.roughness(), c.seed());
-                int cn = c.localIndices().length;
-                int[] carvedLocalIndices = new int[cn];
-                int carvedCount = 0;
-                int[] heatLocalIndices = heat > 0.03f ? new int[cn] : null;
-                long[][] heatDeltas = heat > 0.03f ? new long[cn][] : null;
-                int heatCount = 0;
-                int batchCarved = 0, bestCarved = 0;
-                BlockState bestState = null;
-                double bestX = 0, bestY = 0, bestZ = 0;
-
-                for (short rawIdx : c.localIndices()) {
-                    int localIdx = rawIdx & 0xFFF;
-                    mutablePos.set(
-                        baseX + (localIdx & 15),
-                        baseY + ((localIdx >>> 4) & 15),
-                        baseZ + ((localIdx >>> 8) & 15)
-                    );
-                    BlockState state = level.getBlockState(mutablePos);
-                    if (state.isAir()) continue;
-                    VoxelSolidMaskCache.Entry solidEntry = VoxelSolidMaskCache.get(state);
-                    if (solidEntry.solidCount <= 0) continue;
-                    ConcurrentHashMap<Integer, ClientBlockDamage> curSec = sections.get(secLong);
-                    ClientBlockDamage existing = curSec != null ? curSec.get(localIdx) : null;
-                    long[] delta = VoxelCarveMath.computeConeDelta(
-                        mutablePos, solidEntry.mask, existing != null ? existing.holes : null, null,
-                        start, end, c.startRadius(), c.endRadius(), profile
-                    );
-                    if (delta == null) continue;
-                    int newlyCarved = VoxelBitMath.countBits(delta);
-                    applyClientDelta(secLong, localIdx, mutablePos, solidEntry, existing, delta, halfThreshold, scorchLevel);
-                    carvedLocalIndices[carvedCount++] = localIdx;
-                    if (heatLocalIndices != null) {
-                        heatLocalIndices[heatCount] = localIdx;
-                        heatDeltas[heatCount] = delta;
-                        heatCount++;
-                    }
-
-                    if (newlyCarved > 0) {
-                        batchCarved += newlyCarved;
-                        double fxX = clamp(midX, mutablePos.getX(), mutablePos.getX() + 1.0);
-                        double fxY = clamp(midY, mutablePos.getY(), mutablePos.getY() + 1.0);
-                        double fxZ = clamp(midZ, mutablePos.getZ(), mutablePos.getZ() + 1.0);
-                        spawnDebrisParticles(mc, level, state, fxX, fxY, fxZ, newlyCarved);
-                        if (newlyCarved > bestCarved) {
-                            bestCarved = newlyCarved;
-                            bestState = state;
-                            bestX = fxX; bestY = fxY; bestZ = fxZ;
-                        }
-                    }
-                }
-                pruneClientBatch(level, secLong, baseX, baseY, baseZ, carvedLocalIndices, carvedCount, mutablePos, halfThreshold);
                 if (heatCount > 0) {
                     emitHeatPatches(level, secLong, baseX, baseY, baseZ, heatLocalIndices, heatDeltas, heatCount, heat, mutablePos);
                 }
@@ -589,38 +514,6 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
             float volume = Math.min(1.0f, 0.55f + totalCarved / 2400f);
             float pitch = 0.78f + rand.nextFloat() * 0.22f;
             level.playLocalSound(x, y, z, soundType.getBreakSound(), SoundSource.BLOCKS, volume, pitch, false);
-        }
-    }
-
-    private void pruneClientBatch(
-        Level level, long secLong, int baseX, int baseY, int baseZ,
-        int[] localIndices, int count, BlockPos.MutableBlockPos mutablePos, float halfThreshold
-    ) {
-        if (count == 0) return;
-        BlockPos.MutableBlockPos neighborCursor = new BlockPos.MutableBlockPos();
-        for (int i = 0; i < count; i++) {
-            int localIdx = localIndices[i];
-            ConcurrentHashMap<Integer, ClientBlockDamage> curSec = sections.get(secLong);
-            ClientBlockDamage existing = curSec != null ? curSec.get(localIdx) : null;
-            if (existing == null) continue;
-            int bx = baseX + (localIdx & 15);
-            int by = baseY + ((localIdx >>> 4) & 15);
-            int bz = baseZ + ((localIdx >>> 8) & 15);
-            mutablePos.set(bx, by, bz);
-            BlockState state = level.getBlockState(mutablePos);
-            if (state.isAir()) continue;
-            VoxelSolidMaskCache.Entry solidEntry = VoxelSolidMaskCache.get(state);
-            if (solidEntry.solidCount <= 0) continue;
-
-            long[] pruneDelta = VoxelFloatingPruner.computePruneDelta(
-                solidEntry.mask,
-                existing.holes,
-                dirIdx -> getClientNeighborRemainingSolid(
-                    level, bx + PRUNE_DX[dirIdx], by + PRUNE_DY[dirIdx], bz + PRUNE_DZ[dirIdx], neighborCursor
-                )
-            );
-            if (pruneDelta == null) continue;
-            applyClientDelta(secLong, localIdx, mutablePos, solidEntry, existing, pruneDelta, halfThreshold, existing.scorchLevel);
         }
     }
 

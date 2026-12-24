@@ -1,13 +1,20 @@
 package io.github.sweetzonzi.voxel_carve.network;
 
+import io.github.sweetzonzi.voxel_carve.api.VoxelCarveProfile;
+import io.github.sweetzonzi.voxel_carve.api.VoxelFieldCarve;
+import io.github.sweetzonzi.voxel_carve.api.VoxelSurfaceStyle;
 import io.github.sweetzonzi.voxel_carve.core.VoxelBitMath;
+import io.github.sweetzonzi.voxel_carve.core.VoxelPruneSupport;
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.SectionPos;
 import net.minecraft.network.FriendlyByteBuf;
+import net.minecraft.world.phys.Vec3;
 import net.minecraftforge.network.NetworkEvent;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.List;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -15,9 +22,9 @@ import java.util.function.Supplier;
 /**
  * 按 Section 批量下发的确定性微体素雕刻/恢复原语包（服务端 → 客户端实时同步）。
  * <p>
- * 相比整块 {@code 512} 字节位图，本载荷仅传输紧凑几何参数与 Section 内方块局部索引
+ * 相比整块 {@code 512} 字节位图，本载荷传输紧凑几何参数、必要的支撑上下文与 Section 内方块局部索引
  * {@code lx + (ly << 4) + (lz << 8)}（范围 {@code 0..4095}），客户端使用同一确定性算法重放，
- * 保证双端微体素掩码逐位一致并同步触发本地碎屑粒子、音效与红热余温叠画。
+ * 在相同目标块基线上还原微体素掩码并同步触发本地碎屑粒子、音效与红热余温叠画。
  * <p>
  * <b>线程安全：</b>不可变载荷；编解码在 Netty IO 线程执行，{@link #handleInClient} 自动切回客户端主线程。
  *
@@ -32,7 +39,56 @@ public record SectionVoxelOpsPayload(
     /**
      * 单个 Section 级确定性微体素同步操作原语。
      */
-    public sealed interface Op permits Op.ClearBlocks, Op.PerBlockSphere, Op.ConeCarve, Op.RecoverGrow {
+    public sealed interface Op permits Op.ClearBlocks, Op.Carve, Op.RecoverGrow {
+
+        /** 共用的离散几何与修剪输入。 */
+        sealed interface Carve extends Op permits PerBlockSphere, ConeCarve, FieldCarve {
+            /** 区段局部索引。
+             * @return 区段局部索引
+             */
+            short[] localIndices();
+            /** 扰动强度。
+             * @return 扰动强度
+             */
+            float roughness();
+            /** 世界空间种子。
+             * @return 世界空间种子
+             */
+            int seed();
+            /** 打包的焦黑和红热。
+             * @return 打包的焦黑和红热
+             */
+            byte styleByte();
+            /** 几何切面。
+             * @return 几何切面
+             */
+            VoxelSurfaceStyle surface();
+            /** 与局部索引一一对应的支撑信息，无修剪的项为 null。
+             * @return 与局部索引一一对应的支撑信息，无修剪的项为 null
+             */
+            VoxelPruneSupport[] supports();
+
+            /** 回放参数。
+             * @return 回放参数
+             */
+            default VoxelCarveProfile profile() {
+                return new VoxelCarveProfile(roughness(), seed(), VoxelCarveProfile.unpackScorch(styleByte()),
+                    VoxelCarveProfile.unpackHeat(styleByte()), surface());
+            }
+        }
+
+        /**
+         * 只编码本区段幸存块使用的共享角点。
+         * @param field 离散几何
+         * @param roughness 扰动强度
+         * @param seed 世界空间种子
+         * @param localIndices 区段局部索引
+         * @param styleByte 焦黑与红热
+         * @param surface 几何切面
+         * @param supports 每块的修剪支撑输入
+         */
+        record FieldCarve(VoxelFieldCarve field, float roughness, int seed, short[] localIndices,
+                          byte styleByte, VoxelSurfaceStyle surface, VoxelPruneSupport[] supports) implements Carve {}
 
         /**
          * 批量清除指定方块的微体素损伤记录（每块仅 2 字节）。
@@ -61,6 +117,8 @@ public record SectionVoxelOpsPayload(
          * @param seed           世界空间噪声种子
          * @param localIndices   受影响方块在 Section 内的局部索引数组（范围 {@code 0..4095}）
          * @param quantizedRadii 与 {@code localIndices} 等长的 16 位量化半径数组（{@code 0.5mm} 精度）
+         * @param surface 几何切面
+         * @param supports 每块的修剪支撑输入
          * @param styleByte      打包的焦黑（高 4 位）与初始红热（低 4 位）视觉风格字节
          */
         record PerBlockSphere(
@@ -71,8 +129,27 @@ public record SectionVoxelOpsPayload(
             int seed,
             short[] localIndices,
             short[] quantizedRadii,
-            byte styleByte
-        ) implements Op {
+            byte styleByte,
+            VoxelSurfaceStyle surface,
+            VoxelPruneSupport[] supports
+        ) implements Carve {
+            /**
+             * 兼容默认切面。
+             * @param originX 球心 X
+             * @param originY 球心 Y
+             * @param originZ 球心 Z
+             * @param roughness 边缘扰动强度
+             * @param seed 世界空间种子
+             * @param localIndices 局部索引
+             * @param quantizedRadii 逐块量化半径
+             * @param styleByte 打包的焦黑与红热
+             */
+            public PerBlockSphere(double originX, double originY, double originZ,
+                                  float roughness, int seed, short[] localIndices, short[] quantizedRadii, byte styleByte) {
+                this(originX, originY, originZ, roughness, seed, localIndices, quantizedRadii,
+                    styleByte, VoxelSurfaceStyle.STANDARD, new VoxelPruneSupport[localIndices.length]);
+            }
+
             /**
              * 构造无焦黑、无红热（{@code styleByte = 0}）的逐块球形雕刻原语。
              *
@@ -106,6 +183,8 @@ public record SectionVoxelOpsPayload(
          * @param roughness    边缘毛刺强度，范围 {@code [0, 1]}
          * @param seed         世界空间噪声种子
          * @param localIndices 受影响方块在 Section 内的局部索引数组（范围 {@code 0..4095}）
+         * @param surface 几何切面
+         * @param supports 每块的修剪支撑输入
          * @param styleByte    打包的焦黑（高 4 位）与初始红热（低 4 位）视觉风格字节
          */
         record ConeCarve(
@@ -120,8 +199,31 @@ public record SectionVoxelOpsPayload(
             float roughness,
             int seed,
             short[] localIndices,
-            byte styleByte
-        ) implements Op {
+            byte styleByte,
+            VoxelSurfaceStyle surface,
+            VoxelPruneSupport[] supports
+        ) implements Carve {
+            /**
+             * 兼容默认切面。
+             * @param startX 起点 X
+             * @param startY 起点 Y
+             * @param startZ 起点 Z
+             * @param endX 终点 X
+             * @param endY 终点 Y
+             * @param endZ 终点 Z
+             * @param startRadius 起点半径
+             * @param endRadius 终点半径
+             * @param roughness 边缘扰动强度
+             * @param seed 世界空间种子
+             * @param localIndices 局部索引
+             * @param styleByte 打包的焦黑与红热
+             */
+            public ConeCarve(double startX, double startY, double startZ, double endX, double endY, double endZ,
+                             float startRadius, float endRadius, float roughness, int seed, short[] localIndices, byte styleByte) {
+                this(startX, startY, startZ, endX, endY, endZ, startRadius, endRadius, roughness, seed, localIndices,
+                    styleByte, VoxelSurfaceStyle.STANDARD, new VoxelPruneSupport[localIndices.length]);
+            }
+
             /**
              * 构造无焦黑、无红热（{@code styleByte = 0}）的圆台/圆柱雕刻原语。
              *
@@ -148,10 +250,153 @@ public record SectionVoxelOpsPayload(
         }
     }
 
+    /**
+     * Preserve operation order with room for headers below the clientbound custom payload limit.
+     * One section operation always fits, including six partial faces on all 4096 targets.
+     * @param section destination section
+     * @param ops operations in commit order
+     * @return individually decodable packets
+     */
+    public static List<SectionVoxelOpsPayload> split(SectionPos section, List<Op> ops) {
+        List<SectionVoxelOpsPayload> batches = new ArrayList<>();
+        int first = 0, size = 0;
+        for (int i = 0; i < ops.size(); i++) {
+            Op op = ops.get(i);
+            int bytes;
+            if (op instanceof Op.ClearBlocks c) {
+                bytes = 8 + 2 * c.localIndices.length;
+            } else if (op instanceof Op.RecoverGrow r) {
+                bytes = 8 + 2 * r.localIndices.length;
+            } else {
+                Op.Carve c = (Op.Carve) op;
+                int estimate = 80 + 4 * c.localIndices().length;
+                if (c instanceof Op.FieldCarve) estimate += Math.min(4913, 8 * c.localIndices().length);
+                for (VoxelPruneSupport support : c.supports()) {
+                    if (support != null) estimate += 2 + support.faces().length * 8;
+                }
+                bytes = estimate;
+            }
+            if (i - first == 4096 || size + bytes > 900_000) {
+                batches.add(new SectionVoxelOpsPayload(section, List.copyOf(ops.subList(first, i))));
+                first = i;
+                size = 0;
+            }
+            size += bytes;
+        }
+        if (first < ops.size()) batches.add(new SectionVoxelOpsPayload(section, List.copyOf(ops.subList(first, ops.size()))));
+        return batches;
+    }
+
     private static final int KIND_CLEAR = 0;
     private static final int KIND_PER_BLOCK_SPHERE = 1;
     private static final int KIND_CONE = 2;
     private static final int KIND_RECOVER_GROW = 3;
+    private static final int KIND_FIELD = 4;
+
+    private static void writeTarget(FriendlyByteBuf buf, Op.Carve op, int i) {
+        VoxelPruneSupport support = op.supports()[i];
+        int tag = support == null ? 0 : support.present() == 0 ? 1
+            : support.present() == 63 && support.partial() == 0 ? 2 : 3;
+        buf.writeShort((op.localIndices()[i] & 4095) | tag << 12);
+        if (tag == 3) {
+            buf.writeByte(support.present());
+            buf.writeByte(support.partial());
+            for (long word : support.faces()) buf.writeLong(word);
+        }
+    }
+
+    private static short readTarget(FriendlyByteBuf buf, VoxelPruneSupport[] supports, int i) {
+        int raw = buf.readUnsignedShort();
+        supports[i] = switch (raw >>> 12) {
+            case 0 -> null;
+            case 1 -> VoxelPruneSupport.ISOLATED;
+            case 2 -> VoxelPruneSupport.FULL;
+            case 3 -> {
+                int present = buf.readUnsignedByte(), partial = buf.readUnsignedByte();
+                if (present > 63 || (partial & ~present) != 0) throw new IllegalArgumentException("Invalid faces");
+                long[] faces = new long[Integer.bitCount(partial) * 4];
+                for (int j = 0; j < faces.length; j++) faces[j] = buf.readLong();
+                yield new VoxelPruneSupport(present, partial, faces);
+            }
+            default -> throw new IllegalArgumentException("Unsupported prune mode");
+        };
+        return (short) (raw & 4095);
+    }
+
+    private static int count(FriendlyByteBuf buf) {
+        int n = buf.readVarInt();
+        if (n < 0 || n > VoxelBitMath.VOXEL_COUNT) throw new IllegalArgumentException("Invalid count " + n);
+        return n;
+    }
+
+    private static int corner(int id, int j) {
+        return corner((id & 15) + (j & 1), (id >> 4 & 15) + (j >> 1 & 1), (id >> 8) + (j >> 2));
+    }
+
+    private static int corner(int x, int y, int z) {
+        return x + 17 * (y + 17 * z);
+    }
+
+    private static BlockPos target(SectionPos section, int id) {
+        return new BlockPos(section.minBlockX() + (id & 15), section.minBlockY() + (id >> 4 & 15),
+            section.minBlockZ() + (id >> 8 & 15));
+    }
+
+    private static void writeField(FriendlyByteBuf buf, SectionPos section, Op.FieldCarve op) {
+        buf.writeFloat(op.roughness);
+        buf.writeInt(op.seed);
+        buf.writeByte(op.styleByte);
+        Vec3 origin = op.field.origin();
+        buf.writeBoolean(origin != null);
+        if (origin != null) {
+            buf.writeInt((int) (origin.x * 32));
+            buf.writeInt((int) (origin.y * 32));
+            buf.writeInt((int) (origin.z * 32));
+        }
+        buf.writeVarInt(op.localIndices.length);
+        BitSet seen = new BitSet(4913);
+        for (int i = 0; i < op.localIndices.length; i++) {
+            writeTarget(buf, op, i);
+            int id = op.localIndices[i];
+            long packed = op.field.corners(target(section, id));
+            for (int j = 0; j < 8; j++) {
+                int node = corner(id, j);
+                if (!seen.get(node)) {
+                    buf.writeByte((byte) (packed >>> (8 * j)));
+                    seen.set(node);
+                }
+            }
+        }
+    }
+
+    private static Op.FieldCarve readField(FriendlyByteBuf buf, SectionPos section, VoxelSurfaceStyle surface) {
+        float roughness = buf.readFloat();
+        int seed = buf.readInt();
+        byte style = buf.readByte();
+        Vec3 origin = buf.readBoolean() ? new Vec3(buf.readInt() / 32.0, buf.readInt() / 32.0, buf.readInt() / 32.0) : null;
+        int n = count(buf);
+        short[] ids = new short[n];
+        VoxelPruneSupport[] supports = new VoxelPruneSupport[n];
+        List<BlockPos> targets = new ArrayList<>(n);
+        BitSet seen = new BitSet(4913);
+        byte[] samples = new byte[4913];
+        for (int i = 0; i < n; i++) {
+            int id = ids[i] = readTarget(buf, supports, i);
+            targets.add(target(section, id));
+            for (int j = 0; j < 8; j++) {
+                int node = corner(id, j);
+                if (!seen.get(node)) {
+                    samples[node] = buf.readByte();
+                    seen.set(node);
+                }
+            }
+        }
+        var builder = VoxelFieldCarve.fromCorners((x, y, z) ->
+            samples[corner(x - section.minBlockX(), y - section.minBlockY(), z - section.minBlockZ())] / 64f
+        ).targets(targets);
+        if (origin != null) builder.origin(origin);
+        return new Op.FieldCarve(builder.build(), roughness, seed, ids, style, surface, supports);
+    }
 
     private static volatile @Nullable Consumer<SectionVoxelOpsPayload> clientHandler = null;
 
@@ -182,7 +427,7 @@ public record SectionVoxelOpsPayload(
                 buf.writeVarInt(cb.localIndices.length);
                 for (short idx : cb.localIndices) buf.writeShort(idx);
             } else if (op instanceof Op.PerBlockSphere s) {
-                buf.writeByte(KIND_PER_BLOCK_SPHERE);
+                buf.writeByte(KIND_PER_BLOCK_SPHERE | s.surface.id() << 4);
                 buf.writeDouble(s.originX);
                 buf.writeDouble(s.originY);
                 buf.writeDouble(s.originZ);
@@ -192,11 +437,11 @@ public record SectionVoxelOpsPayload(
                 int n = Math.min(s.localIndices.length, s.quantizedRadii.length);
                 buf.writeVarInt(n);
                 for (int i = 0; i < n; i++) {
-                    buf.writeShort(s.localIndices[i]);
+                    writeTarget(buf, s, i);
                     buf.writeShort(s.quantizedRadii[i]);
                 }
             } else if (op instanceof Op.ConeCarve c) {
-                buf.writeByte(KIND_CONE);
+                buf.writeByte(KIND_CONE | c.surface.id() << 4);
                 buf.writeDouble(c.startX);
                 buf.writeDouble(c.startY);
                 buf.writeDouble(c.startZ);
@@ -209,7 +454,10 @@ public record SectionVoxelOpsPayload(
                 buf.writeInt(c.seed);
                 buf.writeByte(c.styleByte);
                 buf.writeVarInt(c.localIndices.length);
-                for (short idx : c.localIndices) buf.writeShort(idx);
+                for (int i = 0; i < c.localIndices.length; i++) writeTarget(buf, c, i);
+            } else if (op instanceof Op.FieldCarve f) {
+                buf.writeByte(KIND_FIELD | f.surface.id() << 4);
+                writeField(buf, sectionPos, f);
             } else if (op instanceof Op.RecoverGrow rg) {
                 buf.writeByte(KIND_RECOVER_GROW);
                 buf.writeByte(rg.steps);
@@ -229,13 +477,15 @@ public record SectionVoxelOpsPayload(
         int sx = buf.readVarInt();
         int sy = buf.readVarInt();
         int sz = buf.readVarInt();
-        int opCount = Math.max(0, Math.min(4096, buf.readVarInt()));
+        int opCount = count(buf);
         List<Op> ops = new ArrayList<>(opCount);
         for (int k = 0; k < opCount; k++) {
             int kind = buf.readUnsignedByte();
-            switch (kind) {
+            VoxelSurfaceStyle surface = VoxelSurfaceStyle.fromId(kind >>> 4);
+            switch (kind & 15) {
+                case KIND_FIELD -> ops.add(readField(buf, SectionPos.of(sx, sy, sz), surface));
                 case KIND_CLEAR -> {
-                    int n = Math.max(0, Math.min(VoxelBitMath.VOXEL_COUNT, buf.readVarInt()));
+                    int n = count(buf);
                     short[] indices = new short[n];
                     for (int i = 0; i < n; i++) indices[i] = buf.readShort();
                     ops.add(new Op.ClearBlocks(indices));
@@ -247,14 +497,15 @@ public record SectionVoxelOpsPayload(
                     float roughness = buf.readFloat();
                     int seed = buf.readInt();
                     byte styleByte = buf.readByte();
-                    int n = Math.max(0, Math.min(VoxelBitMath.VOXEL_COUNT, buf.readVarInt()));
+                    int n = count(buf);
                     short[] indices = new short[n];
                     short[] radii = new short[n];
+                    VoxelPruneSupport[] supports = new VoxelPruneSupport[n];
                     for (int i = 0; i < n; i++) {
-                        indices[i] = buf.readShort();
+                        indices[i] = readTarget(buf, supports, i);
                         radii[i] = buf.readShort();
                     }
-                    ops.add(new Op.PerBlockSphere(ox, oy, oz, roughness, seed, indices, radii, styleByte));
+                    ops.add(new Op.PerBlockSphere(ox, oy, oz, roughness, seed, indices, radii, styleByte, surface, supports));
                 }
                 case KIND_CONE -> {
                     double sxp = buf.readDouble();
@@ -268,20 +519,20 @@ public record SectionVoxelOpsPayload(
                     float roughness = buf.readFloat();
                     int seed = buf.readInt();
                     byte styleByte = buf.readByte();
-                    int n = Math.max(0, Math.min(VoxelBitMath.VOXEL_COUNT, buf.readVarInt()));
+                    int n = count(buf);
                     short[] indices = new short[n];
-                    for (int i = 0; i < n; i++) indices[i] = buf.readShort();
-                    ops.add(new Op.ConeCarve(sxp, syp, szp, exp, eyp, ezp, sr, er, roughness, seed, indices, styleByte));
+                    VoxelPruneSupport[] supports = new VoxelPruneSupport[n];
+                    for (int i = 0; i < n; i++) indices[i] = readTarget(buf, supports, i);
+                    ops.add(new Op.ConeCarve(sxp, syp, szp, exp, eyp, ezp, sr, er, roughness, seed, indices, styleByte, surface, supports));
                 }
                 case KIND_RECOVER_GROW -> {
                     byte steps = buf.readByte();
-                    int n = Math.max(0, Math.min(VoxelBitMath.VOXEL_COUNT, buf.readVarInt()));
+                    int n = count(buf);
                     short[] indices = new short[n];
                     for (int i = 0; i < n; i++) indices[i] = buf.readShort();
                     ops.add(new Op.RecoverGrow(indices, steps));
                 }
-                default -> {
-                }
+                default -> throw new IllegalArgumentException("Unknown voxel op " + kind);
             }
         }
         return new SectionVoxelOpsPayload(SectionPos.of(sx, sy, sz), ops);

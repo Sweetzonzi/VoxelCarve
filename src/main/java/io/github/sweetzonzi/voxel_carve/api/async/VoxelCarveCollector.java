@@ -1,5 +1,6 @@
 package io.github.sweetzonzi.voxel_carve.api.async;
 
+import io.github.sweetzonzi.voxel_carve.api.VoxelFieldCarve;
 import io.github.sweetzonzi.voxel_carve.api.VoxelCarveProfile;
 import io.github.sweetzonzi.voxel_carve.core.LevelVoxelDamageManager;
 import io.github.sweetzonzi.voxel_carve.core.PendingBlockCarve;
@@ -259,5 +260,19 @@ public final class VoxelCarveCollector {
      */
     public static void unregisterListener(@NotNull VoxelDamageListener listener) {
         LevelVoxelDamageManager.unregisterListener(listener);
+    }
+
+    /**
+     * 任意线程提交不可变几何，合入时依主线程最新的方块与损伤状态重新计算。
+     * @param level 服务端世界
+     * @param field 已量化的不可变场
+     * @param profile 轮廓参数
+     */
+    public static void enqueueField(
+        @NotNull ServerLevel level, @NotNull VoxelFieldCarve field, @NotNull VoxelCarveProfile profile
+    ) {
+        LevelVoxelDamageManager.get(level).enqueueAsyncPrimitive(
+            new LevelVoxelDamageManager.AsyncPrimitiveCarve.Field(field, profile)
+        );
     }
 }

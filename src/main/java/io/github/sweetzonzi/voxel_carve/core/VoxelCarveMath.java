@@ -2,6 +2,8 @@ package io.github.sweetzonzi.voxel_carve.core;
 
 import io.github.sweetzonzi.voxel_carve.api.VoxelCarveProfile;
 import io.github.sweetzonzi.voxel_carve.api.VoxelMath;
+import io.github.sweetzonzi.voxel_carve.api.VoxelSurfaceStyle;
+import io.github.sweetzonzi.voxel_carve.api.VoxelFieldCarve;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.phys.Vec3;
 import org.jetbrains.annotations.NotNull;
@@ -33,7 +35,7 @@ public final class VoxelCarveMath {
     ) {
         if (!Float.isFinite(radius) || radius <= 0f) return;
         if (!isFinite(center)) return;
-        double reach = (double) radius + (double) maxJitterAmplitude(radius, profile.roughness()) + VOXEL;
+        double reach = VoxelSurfaceMath.reach(radius, profile) + VOXEL;
         int minX = (int) Math.floor(center.x - reach);
         int maxX = (int) Math.floor(center.x + reach);
         int minY = (int) Math.floor(center.y - reach);
@@ -61,7 +63,7 @@ public final class VoxelCarveMath {
         float sr = Float.isFinite(startRadius) ? Math.max(0f, startRadius) : 0f;
         float er = Float.isFinite(endRadius) ? Math.max(0f, endRadius) : 0f;
         float maxR = Math.max(sr, er);
-        double reach = (double) maxR + (double) maxJitterAmplitude(maxR, profile.roughness()) + VOXEL;
+        double reach = VoxelSurfaceMath.reach(maxR, profile) + VOXEL;
 
         double dx = end.x - start.x;
         double dy = end.y - start.y;
@@ -118,7 +120,7 @@ public final class VoxelCarveMath {
         float roughness = profile.roughness();
         int seed = profile.seed();
         float jitterAmp = maxJitterAmplitude(radius, roughness);
-        double maxReach = (double) radius + (double) jitterAmp;
+        double maxReach = VoxelSurfaceMath.reach(radius, profile);
 
         int lxMin = clampCell((int) Math.floor((center.x - maxReach - bx) * N));
         int lxMax = clampCell((int) Math.ceil((center.x + maxReach - bx) * N));
@@ -149,7 +151,18 @@ public final class VoxelCarveMath {
                     double dx = wx - center.x;
                     double distSq = dyzSq + dx * dx;
                     double effR;
-                    if (roughness > 0f) {
+                    if (profile.surface() != VoxelSurfaceStyle.STANDARD) {
+                        int x = (baseVx + lx) * 2 + 1, y = (baseVy + ly) * 2 + 1, z = (baseVz + lz) * 2 + 1;
+                        int step = VoxelSurfaceMath.step(x, y, z, radius, profile);
+                        if (step > 2) {
+                            x = VoxelSurfaceMath.center(x, step);
+                            y = VoxelSurfaceMath.center(y, step);
+                            z = VoxelSurfaceMath.center(z, step);
+                            double px = x / 32.0 - center.x, py = y / 32.0 - center.y, pz = z / 32.0 - center.z;
+                            distSq = pz * pz + py * py + px * px;
+                        }
+                        effR = VoxelSurfaceMath.effectiveRadius(distSq, x, y, z, center, radius, profile);
+                    } else if (roughness > 0f) {
                         float noise = VoxelBitMath.fractalCarveNoise(baseVx + lx, baseVy + ly, baseVz + lz, seed);
                         effR = Math.max(0f, radius + noise * jitterAmp);
                     } else {
@@ -211,7 +224,7 @@ public final class VoxelCarveMath {
         float roughness = profile.roughness();
         int seed = profile.seed();
         float maxR = Math.max(sr, er);
-        double maxReach = (double) maxR + (double) maxJitterAmplitude(maxR, roughness) + VOXEL;
+        double maxReach = VoxelSurfaceMath.reach(maxR, profile) + VOXEL;
 
         int lxMin = clampCell((int) Math.floor((Math.min(start.x, end.x) - maxReach - bx) * N));
         int lxMax = clampCell((int) Math.ceil((Math.max(start.x, end.x) + maxReach - bx) * N));
@@ -249,7 +262,24 @@ public final class VoxelCarveMath {
 
                         float localR = sr + (er - sr) * (float) t;
                         double effR;
-                        if (roughness > 0f) {
+                        if (profile.surface() != VoxelSurfaceStyle.STANDARD) {
+                            int x = (baseVx + lx) * 2 + 1, y = (baseVy + ly) * 2 + 1, z = (baseVz + lz) * 2 + 1;
+                            int step = VoxelSurfaceMath.step(x, y, z, localR, profile);
+                            // Clip end planes at the actual voxel, group only the wall samples.
+                            if (step > 2) {
+                                x = VoxelSurfaceMath.center(x, step);
+                                y = VoxelSurfaceMath.center(y, step);
+                                z = VoxelSurfaceMath.center(z, step);
+                                double gx = x / 32.0 - start.x, gy = y / 32.0 - start.y, gz = z / 32.0 - start.z;
+                                t = clamp01((gx * dx + gy * dy + gz * dz) * invLenSq);
+                                localR = sr + (er - sr) * (float) t;
+                                px = dx * t - gx;
+                                py = dy * t - gy;
+                                pz = dz * t - gz;
+                                distSq = px * px + py * py + pz * pz;
+                            }
+                            effR = VoxelSurfaceMath.effectiveRadius(distSq, x, y, z, start, localR, profile);
+                        } else if (roughness > 0f) {
                             float noise = VoxelBitMath.fractalCarveNoise(baseVx + lx, baseVy + ly, baseVz + lz, seed);
                             effR = Math.max(0f, localR + noise * maxJitterAmplitude(localR, roughness));
                         } else {
@@ -337,6 +367,74 @@ public final class VoxelCarveMath {
             }
         }
         return delta;
+    }
+
+    /**
+     * Trilinear interpolation of eight signed bytes in x-fastest order.
+     * @param pos world block position
+     * @param solid original solid
+     * @param existing previous holes
+     * @param pending worker overlay holes
+     * @param field quantized signed field
+     * @param profile surface parameters
+     * @return newly removed bits or null
+     */
+    public static long @Nullable [] computeFieldDelta(
+        BlockPos pos, long[] solid, long @Nullable [] existing, long @Nullable [] pending,
+        VoxelFieldCarve field, VoxelCarveProfile profile
+    ) {
+        Long packed = field.corners(pos);
+        if (packed == null) return null;
+        int[] q = new int[8];
+        for (int i = 0; i < 8; i++) q[i] = (byte) (packed >>> (i * 8));
+        int bx = pos.getX() * 32, by = pos.getY() * 32, bz = pos.getZ() * 32;
+        // Fields express signed distances in blocks and have no primitive radius.
+        final float fullScale = 2f;
+        double extent = profile.surface() == VoxelSurfaceStyle.STANDARD
+            ? maxJitterAmplitude(fullScale, profile.roughness()) : 1.5 * profile.roughness();
+        long[] delta = null;
+        for (int i = 0; i < VoxelBitMath.VOXEL_COUNT; i++) {
+            if (!isCarvableCell(solid, existing, pending, i)) continue;
+            int x = bx + (i & 15) * 2 + 1;
+            int y = by + (i >> 4 & 15) * 2 + 1;
+            int z = bz + (i >> 8) * 2 + 1;
+            int step = VoxelSurfaceMath.step(x, y, z, fullScale, profile);
+            x = VoxelSurfaceMath.center(x, step);
+            y = VoxelSurfaceMath.center(y, step);
+            z = VoxelSurfaceMath.center(z, step);
+            int u = x - bx, v = y - by, w = z - bz;
+            int a = q[0] * (32 - u) + q[1] * u;
+            int b = q[2] * (32 - u) + q[3] * u;
+            int c = q[4] * (32 - u) + q[5] * u;
+            int d = q[6] * (32 - u) + q[7] * u;
+            int value = (a * (32 - v) + b * v) * (32 - w) + (c * (32 - v) + d * v) * w;
+            double margin = value / (64.0 * 32 * 32 * 32);
+            if (margin > extent || (margin > -extent
+                && margin + VoxelSurfaceMath.offset(x, y, z, field.origin(), fullScale, profile) > 0)) {
+                if (delta == null) delta = new long[VoxelBitMath.WORD_COUNT];
+                VoxelBitMath.setBit(delta, i);
+            }
+        }
+        return delta;
+    }
+
+    /**
+     * 按方块中心到爆心/参考点的连续径向距离衰减焦黑等级（双端确定性一致，零额外同步字节）。
+     * <p>
+     * 距离 {@code <= 1.5} 格的近爆心区保持满额焦黑，向外按平滑幂函数衰减，
+     * 避免大范围爆炸坑边缘出现与爆心同等浓度的方块级硬黑边。
+     *
+     * @param origin          爆心/参考点（为 {@code null} 时原样返回 {@code baseScorchLevel}）
+     * @param pos             目标方块坐标
+     * @param baseScorchLevel 基础焦黑等级（{@code 0..15}）
+     * @return 连续衰减后的焦黑等级（{@code 0..15}）
+     */
+    public static int radialScorchLevel(@Nullable Vec3 origin, @NotNull BlockPos pos, int baseScorchLevel) {
+        if (baseScorchLevel <= 0 || origin == null) return Math.max(0, Math.min(15, baseScorchLevel));
+        double d = Math.sqrt(pos.distToCenterSqr(origin.x, origin.y, origin.z));
+        double excess = Math.max(0.0, d - 1.5);
+        double mult = 1.0 / (1.0 + 0.35 * Math.pow(excess, 1.4));
+        return Math.max(1, Math.min(15, (int) Math.round(baseScorchLevel * mult)));
     }
 
     private static boolean isCarvableCell(

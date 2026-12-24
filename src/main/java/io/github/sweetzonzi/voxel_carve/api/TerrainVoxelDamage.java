@@ -347,4 +347,17 @@ public final class TerrainVoxelDamage {
             return mask != null && VoxelBitMath.isBitSet(mask, localIndex);
         }
     }
+
+    /**
+     * 服务端主线程一次提交跨方块空腔。只接管通过权限、区块与容量检查的目标。
+     * @param level 服务端世界
+     * @param field 量化几何、可写集合与本轮支撑上下文
+     * @param profile 几何切面、粗糙度、种子和视觉参数
+     * @return 实际破坏统计和接管集合，包括保留的零增量目标
+     */
+    public static @NotNull VoxelFieldResult carveField(
+        @NotNull ServerLevel level, @NotNull VoxelFieldCarve field, @NotNull VoxelCarveProfile profile
+    ) {
+        return LevelVoxelDamageManager.get(level).carveField(field, profile);
+    }
 }

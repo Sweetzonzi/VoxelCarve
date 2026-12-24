@@ -23,6 +23,13 @@
 
 ![不同口径与破坏风格对比](docs/media/caliber_comparison.png)
 
+### 四种表面切面风格实拍对比（`CLEAN / STANDARD / CHIPPED / BLOCKY`）
+
+| 球形坑（`carveSphere`，r = 2.12，seed = 42） | 自由双腔（`VoxelFieldCarve.fromCorners`，seed = 42） |
+| :---: | :---: |
+| ![球形坑四风格对比](docs/media/surface_styles_sphere.png) | ![自由双腔四风格对比](docs/media/surface_styles_field.png) |
+| 同一平滑石体块上的四种切面对比，清晰区分光滑基准、细毛刺、成片崩裂与块状剥落 | 共享角点体积场跨方块零接缝，支持任意非球形/多腔复合破口 |
+
 ### 红热余温冷却与世界时钟渐进愈合
 
 | 红热 → 冷却（黄昏实机） | 世界时钟向心渐进愈合（加速演示） |
@@ -84,6 +91,30 @@ TerrainVoxelDamage.carveCone(serverLevel, entryPos, exitPos, 0.12f, 0.22f, apfsd
 // 爆炸冲击坑（带掩体衰减的逐方块半径 + 重度焦黑与红热）
 TerrainVoxelDamage.carveSpherePerBlock(serverLevel, blastCenter, perBlockRadii, VoxelCarveProfile.blast(0.65f, seed));
 ```
+
+### 1.1.0 通用切面与自由空腔
+
+球、单块球、逐块球、直孔、变径孔和自由空腔都接收同一个 `VoxelCarveProfile`（旧调用默认 `STANDARD`），协议版本为 `2`。
+
+| 想要的效果 | 轮廓 |
+| --- | --- |
+| 平滑基准 | `VoxelCarveProfile.CLEAN` |
+| 常规毛刺 | `VoxelCarveProfile.rough(0.55f, seed)` |
+| 成片崩裂 | `profile.withSurface(VoxelSurfaceStyle.CHIPPED)` |
+| 块状剥落 | `profile.withSurface(VoxelSurfaceStyle.BLOCKY)` |
+
+```java
+var profile = VoxelCarveProfile.blast(0.55f, seed).withSurface(VoxelSurfaceStyle.BLOCKY);
+var field = VoxelFieldCarve.fromVolume(footprint, 1.0f, 0.20f)
+    .targets(rim)
+    .assumeEmpty(confirmedCore)
+    .origin(blastCenter)
+    .build();
+var result = TerrainVoxelDamage.carveField(serverLevel, field, profile);
+```
+
+- 也支持 `VoxelFieldCarve.fromCorners((x, y, z) -> ...)` 直接传入共享角点有符号余量（正值挖除、负值保留），双端共用同一 1/64 格量化角点场。
+- 异步提交可使用 `VoxelCarveCollector.enqueueField(serverLevel, field, profile)`；预计算掩码原语构造器 `VoxelCarveOpMeta.Sphere` / `Cone` 接受完整 `VoxelCarveProfile` 以保留表面切面类型。
 
 ### 2. 射线穿深切片遍历
 

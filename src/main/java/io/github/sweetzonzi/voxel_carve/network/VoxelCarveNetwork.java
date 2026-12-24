@@ -17,7 +17,7 @@ import java.util.Optional;
  */
 public final class VoxelCarveNetwork {
 
-    private static final String PROTOCOL_VERSION = "1";
+    private static final String PROTOCOL_VERSION = "2";
 
     @SuppressWarnings("removal")
     private static final SimpleChannel CHANNEL = NetworkRegistry.newSimpleChannel(

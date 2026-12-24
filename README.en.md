@@ -21,6 +21,13 @@
 
 ![Caliber and destruction style comparison](docs/media/caliber_comparison.png)
 
+### Surface Fracture Styles In-Game (`CLEAN / STANDARD / CHIPPED / BLOCKY`)
+
+| Sphere Cavity (`carveSphere`, r = 2.12, seed = 42) | Twin-Lobe Shared Field (`VoxelFieldCarve.fromCorners`, seed = 42) |
+| :---: | :---: |
+| ![Sphere 4-style comparison](docs/media/surface_styles_sphere.png) | ![Shared field 4-style comparison](docs/media/surface_styles_field.png) |
+| Same geometry on Smooth Stone comparing clean, standard roughness, layered chipping, and blocky steps | Cross-block seamless shared-corner field for arbitrary irregular or multi-lobe cavities |
+
 ### Blackbody Cooling Glow & Progressive Inward Recovery
 
 | Red-Hot → Cooled Charcoal (Zero Chunk Rebake) | World-Clock Inward Progressive Recovery (Sped Up) |
@@ -80,6 +87,23 @@ TerrainVoxelDamage.carveCone(serverLevel, entryPos, exitPos, 0.12f, 0.22f, apfsd
 // Lock-free submission from an async physics/ballistics worker thread
 VoxelCarveCollector.enqueueCone(serverLevel, entryPos, exitPos, 0.12f, 0.22f, apfsds);
 ```
+
+## Surface styles and shared fields in 1.1.0
+
+Network protocol version is `2`. All six geometry entry points accept `VoxelCarveProfile` with `VoxelSurfaceStyle` (`STANDARD`, `CHIPPED`, `BLOCKY`) plus shared-corner `VoxelFieldCarve`:
+
+```java
+var profile = VoxelCarveProfile.blast(0.55f, seed).withSurface(VoxelSurfaceStyle.BLOCKY);
+var field = VoxelFieldCarve.fromVolume(footprint, 1.0f, 0.20f)
+    .targets(rim)
+    .assumeEmpty(confirmedCore)
+    .origin(blastCenter)
+    .build();
+var result = TerrainVoxelDamage.carveField(serverLevel, field, profile);
+```
+
+- Use `VoxelFieldCarve.fromCorners(sampler)` for custom signed-margin fields (positive = carved, negative = kept, quantized at 1/64 block).
+- Use `VoxelCarveCollector.enqueueField` for async submission, and `VoxelCarveOpMeta.Sphere` / `Cone` overloads accepting `VoxelCarveProfile` to preserve surface styles.
 
 ## Performance Benchmarks
 
