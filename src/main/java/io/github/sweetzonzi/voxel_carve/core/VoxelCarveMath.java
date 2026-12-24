@@ -5,6 +5,9 @@ import io.github.sweetzonzi.voxel_carve.api.VoxelMath;
 import io.github.sweetzonzi.voxel_carve.api.VoxelSurfaceStyle;
 import io.github.sweetzonzi.voxel_carve.api.VoxelFieldCarve;
 import net.minecraft.core.BlockPos;
+import net.minecraft.tags.BlockTags;
+import net.minecraft.world.level.block.SoundType;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.Vec3;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -470,6 +473,122 @@ public final class VoxelCarveMath {
         float noise = ((h & 0xFFFF) / 32767.5f) - 1.0f; // [-1, 1]
         float jitter = 1.0f + 0.16f * noise;
         return Math.max(0.22f, Math.min(1.15f, radial * jitter));
+    }
+
+    /** 无量纲辐射/对流比 {@code γ = β·τ}（控制白热闪光向暗红余烬回落的陡峭程度）。 */
+    public static final float RADIATION_CONVECTION_RATIO = 3.5f;
+
+    /** 肉眼可见余烬下限温度；低于该值即视为熄灭并提前停止绘制。 */
+    public static final float VISIBLE_TEMP_CUTOFF = 0.018f;
+
+    private static final double CUTOFF_INV_CUBE = 1.0 / ((double) VISIBLE_TEMP_CUTOFF * VISIBLE_TEMP_CUTOFF * VISIBLE_TEMP_CUTOFF);
+
+    /**
+     * 按特征破口/弹孔半径估算热冲击受热层深度系数 {@code f_scale}（亚线性平方根标度）。
+     * 小口径子弹仅加热极薄表皮而快速冷却，大当量炮弹/爆炸深层蓄热而缓慢冷却。
+     *
+     * @param featureRadius 特征半径（米；非正或非有限值时回退 {@code 1.0}）
+     * @return 尺度时间常数倍率，范围 {@code [0.55, 1.75]}
+     */
+    public static float scaleThermalFactor(float featureRadius) {
+        float r = Float.isFinite(featureRadius) && featureRadius > 0f ? featureRadius : 1.0f;
+        return Math.max(0.55f, Math.min(1.75f, 0.55f + 0.45f * (float) Math.sqrt(r)));
+    }
+
+    /**
+     * 按方块材质（原版标签与音效材质）估算相对热惯性倍率 {@code f_mat}，自动兼容所有第三方模组方块。
+     * 金属蓄热最高、砖石为基准、木材与松散土壤冷却更快。
+     *
+     * @param state 目标方块状态
+     * @return 材质时间常数倍率（金属 {@code 1.45}、砖石 {@code 1.00}、木材 {@code 0.75}、泥沙 {@code 0.65}）
+     */
+    @SuppressWarnings("deprecation")
+    public static float materialThermalFactor(@NotNull BlockState state) {
+        SoundType sound = state.getSoundType();
+        if (state.is(BlockTags.BEACON_BASE_BLOCKS)
+            || sound == SoundType.METAL
+            || sound == SoundType.COPPER
+            || sound == SoundType.NETHERITE_BLOCK
+            || sound == SoundType.ANVIL
+            || sound == SoundType.CHAIN) {
+            return 1.45f;
+        }
+        if (state.is(BlockTags.PLANKS)
+            || state.is(BlockTags.LOGS)
+            || state.is(BlockTags.WOODEN_STAIRS)
+            || state.is(BlockTags.WOODEN_SLABS)
+            || state.is(BlockTags.WOODEN_FENCES)
+            || sound == SoundType.WOOD
+            || sound == SoundType.BAMBOO_WOOD
+            || sound == SoundType.CHERRY_WOOD
+            || sound == SoundType.NETHER_WOOD
+            || sound == SoundType.WOOL) {
+            return 0.75f;
+        }
+        if (state.is(BlockTags.DIRT)
+            || state.is(BlockTags.SAND)
+            || sound == SoundType.GRAVEL
+            || sound == SoundType.GRASS
+            || sound == SoundType.SAND
+            || sound == SoundType.MUD
+            || sound == SoundType.SOUL_SAND
+            || sound == SoundType.SOUL_SOIL) {
+            return 0.65f;
+        }
+        return 1.00f;
+    }
+
+    /**
+     * 按腔体内壁深度（辐射角系数与空气滞流近似）与径向暴露程度估算局部几何时间常数倍率 {@code f_geom}。
+     *
+     * @param edgeDist     距离方块外边界的微体素深度（{@code 0} 表示外露唇边，{@code 1..8} 表示内壁深度）
+     * @param radialFactor 局部径向热度系数（来自 {@link #radialHeatFactor}）
+     * @return 局部几何冷却时间常数倍率，范围 {@code [0.45, 1.30]}
+     */
+    public static float cavityGeometryFactor(int edgeDist, float radialFactor) {
+        float enclosure = edgeDist <= 0
+            ? 0.80f
+            : (0.90f + 0.24f * (Math.min(8, edgeDist) / 8.0f));
+        float radialTerm = 0.58f + 0.42f * Math.max(0.22f, Math.min(1.15f, radialFactor));
+        return Math.max(0.45f, Math.min(1.30f, enclosure * radialTerm));
+    }
+
+    /**
+     * 热辐射 + 牛顿冷却组合集总方程 {@code dT/dt = -T/τ - β·T⁴} 的精确闭式 Bernoulli 解析解。
+     * <p>
+     * 高温白热段因 {@code T⁴} 辐射急速回落至亮橙/暗红，低温余烬段按 {@code e^(-t/τ)} 缓慢衰减。
+     *
+     * @param t0         初始归一化温度（{@code [0, 1]}）
+     * @param invTau     局部冷却时间常数的倒数 {@code 1/τ}（单位：{@code s⁻¹}）
+     * @param elapsedSec 自受热时刻起流逝的秒数
+     * @return 当前瞬时归一化温度（{@code [0, 1]}；低于可见阈值时返回 {@code 0f}）
+     */
+    public static float bernoulliCoolingTemp(float t0, float invTau, float elapsedSec) {
+        if (t0 <= VISIBLE_TEMP_CUTOFF || invTau <= 0f) return 0f;
+        float t0c = Math.min(1.0f, t0);
+        if (elapsedSec <= 0f) return t0c;
+        double u = (double) elapsedSec * (double) invTau;
+        if (u > 7.5) return 0f;
+        double e1 = Math.exp(-u);
+        double denom = 1.0 + (double) RADIATION_CONVECTION_RATIO * t0c * t0c * t0c * (1.0 - e1 * e1 * e1);
+        float temp = (float) ((t0c * e1) / Math.cbrt(denom));
+        return temp <= VISIBLE_TEMP_CUTOFF ? 0f : temp;
+    }
+
+    /**
+     * 解析计算单面片从 {@code t0} 冷却至可见下限 {@link #VISIBLE_TEMP_CUTOFF} 所需的精确寿命（秒）。
+     *
+     * @param t0     初始归一化温度（{@code [0, 1]}）
+     * @param invTau 局部冷却时间常数倒数 {@code 1/τ}（{@code s⁻¹}）
+     * @return 精确可见寿命（秒），无效或已低于阈值时返回 {@code 0f}
+     */
+    public static float maxVisibleCoolingSeconds(float t0, float invTau) {
+        if (t0 <= VISIBLE_TEMP_CUTOFF || invTau <= 0f) return 0f;
+        double t0c = Math.min(1.0, t0);
+        double ratio = (CUTOFF_INV_CUBE + RADIATION_CONVECTION_RATIO)
+            / ((1.0 / (t0c * t0c * t0c)) + RADIATION_CONVECTION_RATIO);
+        if (ratio <= 1.0) return 0f;
+        return (float) (Math.log(ratio) / (3.0 * invTau));
     }
 
     private static boolean isCarvableCell(
