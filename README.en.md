@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/media/icon_512.png" width="160" alt="VoxelCarve Logo" />
+</p>
+
 # VoxelCarve — Sub-Voxel Terrain Destruction Library
 
 ![Minecraft](https://img.shields.io/badge/Minecraft-1.20.1-green)
@@ -110,6 +114,7 @@ var result = TerrainVoxelDamage.carveField(serverLevel, field, profile);
 
 - Use `VoxelFieldCarve.fromCorners(sampler)` for custom signed-margin fields (positive = carved, negative = kept, quantized at 1/64 block).
 - Use `VoxelCarveCollector.enqueueField` for async submission, and `VoxelCarveOpMeta.Sphere` / `Cone` overloads accepting `VoxelCarveProfile` to preserve surface styles.
+- **Physically-based red-hot cooling (`voxel_carve-client.toml` → `heatCoolingTimeConstantSeconds`, default `4.0s`, `0.0` disables)**: each heat quad carries its own `(T0, 1/τ)` scaled by material thermal inertia (metal > masonry > wood > soil), feature scale, and cavity geometry, evaluated via the closed-form radiation + Newton-cooling Bernoulli solution with zero per-tick simulation or network overhead, automatic ghost-quad pruning on re-carving/block removal, and in-place same-face thermal superposition.
 
 ## Performance Benchmarks
 

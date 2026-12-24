@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/media/icon_512.png" width="160" alt="VoxelCarve Logo" />
+</p>
+
 # VoxelCarve — 地形微体素破坏库
 
 ![Minecraft](https://img.shields.io/badge/Minecraft-1.20.1-green)
@@ -156,6 +160,7 @@ VoxelCarveCollector.enqueueBlockDelta(serverLevel, pos, state, deltaMask, scorch
 | `voxel_carve-server.toml` | `halfVoxelCollisionThreshold` | `0.20` | `2×2×2` 半格象限清空比例阈值（`0` = 禁用半格碰撞） |
 | `voxel_carve-server.toml` | `useBlockWhitelist` | `false` | `false` 为黑名单模式（排除 `#voxel_carve:uncarvable`）；`true` 为白名单模式（仅允许 `#voxel_carve:carvable`） |
 | `voxel_carve-client.toml` | `clientRebuildIntervalTicks` | `2` | 客户端区块重烘合并节流间隔（tick） |
+| `voxel_carve-client.toml` | `heatCoolingTimeConstantSeconds` | `4.0` | 红热余温基础冷却时间常数 τ₀（秒，按材质热惯性、破口尺度与腔体遮挡解析缩放；`0.0` 禁用红热发光） |
 
 > 数据包方块标签（支持 `/reload` 热重载）：`data/voxel_carve/tags/blocks/uncarvable.json`（黑名单，优先级最高）与 `data/voxel_carve/tags/blocks/carvable.json`（白名单）。
 
