@@ -437,6 +437,41 @@ public final class VoxelCarveMath {
         return Math.max(1, Math.min(15, (int) Math.round(baseScorchLevel * mult)));
     }
 
+    /**
+     * 按世界空间坐标到爆心/参考点的径向距离与 1/4 格确定性空间微扰，计算局部红热强度系数。
+     * <p>
+     * 近爆心区域保持高热度（最高 {@code 1.15}），随距离向外平滑衰减至外缘的较低余温，并叠加 ±16% 的
+     * 确定性空间起伏，避免冷却过程呈现规整几何同心圆，实现由外向内收缩的有机异步冷却。
+     *
+     * @param origin 爆心/参考点（为 {@code null} 时仅施加局部空间微扰）
+     * @param wx     面片中心世界 X 坐标
+     * @param wy     面片中心世界 Y 坐标
+     * @param wz     面片中心世界 Z 坐标
+     * @return 局部热度系数，范围 {@code [0.22, 1.15]}
+     */
+    public static float radialHeatFactor(@Nullable Vec3 origin, double wx, double wy, double wz) {
+        float radial = 1.0f;
+        if (origin != null) {
+            double dx = wx - origin.x;
+            double dy = wy - origin.y;
+            double dz = wz - origin.z;
+            double d = Math.sqrt(dx * dx + dy * dy + dz * dz);
+            if (d > 0.85) {
+                double excess = d - 0.85;
+                radial = (float) (1.0 / (1.0 + 0.28 * Math.pow(excess, 1.35)));
+            }
+        }
+        int qx = (int) Math.floor(wx * 4.0);
+        int qy = (int) Math.floor(wy * 4.0);
+        int qz = (int) Math.floor(wz * 4.0);
+        int h = qx * 374761393 + qy * 668265263 + qz * 2147483647;
+        h = (h ^ (h >>> 13)) * 1274126177;
+        h ^= (h >>> 16);
+        float noise = ((h & 0xFFFF) / 32767.5f) - 1.0f; // [-1, 1]
+        float jitter = 1.0f + 0.16f * noise;
+        return Math.max(0.22f, Math.min(1.15f, radial * jitter));
+    }
+
     private static boolean isCarvableCell(
         long[] originalSolid,
         long @Nullable [] mainHoles,

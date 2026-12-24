@@ -1,12 +1,14 @@
 package io.github.sweetzonzi.voxel_carve.client;
 
 import io.github.sweetzonzi.voxel_carve.core.VoxelBitMath;
+import io.github.sweetzonzi.voxel_carve.core.VoxelCarveMath;
 import net.minecraft.client.renderer.FaceInfo;
 import net.minecraft.client.renderer.RenderType;
 import net.minecraft.client.renderer.block.model.BakedQuad;
 import net.minecraft.client.renderer.texture.TextureAtlasSprite;
 import net.minecraft.core.Direction;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.Vec3;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
@@ -44,6 +46,7 @@ public final class VoxelDamageMeshBuilder {
     private static final float INTERIOR_SCORCH_R = 0.40f;
     private static final float INTERIOR_SCORCH_G = 0.45f;
     private static final float INTERIOR_SCORCH_B = 0.50f;
+    private static final int MAX_GRADIENT_HEAT_STRIP = 4;
     private static final float[] EMPTY_FLOAT_ARRAY = new float[0];
 
     private static final Direction[] DIRECTIONS = Direction.values();
@@ -85,7 +88,8 @@ public final class VoxelDamageMeshBuilder {
             float x1, float y1, float z1,
             float x2, float y2, float z2,
             float x3, float y3, float z3,
-            float faceWeight
+            float faceWeight,
+            float heatFactor
         ) {
             ensureHeatCapacity(HEAT_STRIDE);
             int off = heatLen;
@@ -103,6 +107,7 @@ public final class VoxelDamageMeshBuilder {
             buf[off + 10] = y3;
             buf[off + 11] = z3;
             buf[off + 12] = faceWeight;
+            buf[off + 13] = heatFactor;
             heatLen = off + HEAT_STRIDE;
         }
     }
@@ -118,6 +123,8 @@ public final class VoxelDamageMeshBuilder {
         private final @Nullable RenderType layer;
         private final int scorchLevel;
         private final int cleanNeighborMask;
+        private final int surfaceScorchFaceMask;
+        private final int surfaceScorchLevel;
         private final int hash;
 
         public CacheKey(
@@ -128,7 +135,7 @@ public final class VoxelDamageMeshBuilder {
             @Nullable RenderType layer,
             int scorchLevel
         ) {
-            this(state, damageVersion, revealedFaceBits, sideOrdinal, layer, scorchLevel, 0);
+            this(state, damageVersion, revealedFaceBits, sideOrdinal, layer, scorchLevel, 0, 0, 0);
         }
 
         public CacheKey(
@@ -140,6 +147,20 @@ public final class VoxelDamageMeshBuilder {
             int scorchLevel,
             int cleanNeighborMask
         ) {
+            this(state, damageVersion, revealedFaceBits, sideOrdinal, layer, scorchLevel, cleanNeighborMask, 0, 0);
+        }
+
+        public CacheKey(
+            BlockState state,
+            int damageVersion,
+            int revealedFaceBits,
+            int sideOrdinal,
+            @Nullable RenderType layer,
+            int scorchLevel,
+            int cleanNeighborMask,
+            int surfaceScorchFaceMask,
+            int surfaceScorchLevel
+        ) {
             this.state = state;
             this.damageVersion = damageVersion;
             this.revealedFaceBits = revealedFaceBits;
@@ -147,6 +168,8 @@ public final class VoxelDamageMeshBuilder {
             this.layer = layer;
             this.scorchLevel = scorchLevel;
             this.cleanNeighborMask = cleanNeighborMask;
+            this.surfaceScorchFaceMask = surfaceScorchFaceMask;
+            this.surfaceScorchLevel = surfaceScorchLevel;
             int h = Objects.hashCode(state);
             h = 31 * h + damageVersion;
             h = 31 * h + revealedFaceBits;
@@ -154,6 +177,8 @@ public final class VoxelDamageMeshBuilder {
             h = 31 * h + Objects.hashCode(layer);
             h = 31 * h + scorchLevel;
             h = 31 * h + cleanNeighborMask;
+            h = 31 * h + surfaceScorchFaceMask;
+            h = 31 * h + surfaceScorchLevel;
             this.hash = h;
         }
 
@@ -172,6 +197,8 @@ public final class VoxelDamageMeshBuilder {
                 && sideOrdinal == other.sideOrdinal
                 && scorchLevel == other.scorchLevel
                 && cleanNeighborMask == other.cleanNeighborMask
+                && surfaceScorchFaceMask == other.surfaceScorchFaceMask
+                && surfaceScorchLevel == other.surfaceScorchLevel
                 && state == other.state
                 && Objects.equals(layer, other.layer);
         }
@@ -210,6 +237,20 @@ public final class VoxelDamageMeshBuilder {
         long @NotNull [] holes,
         @NotNull List<BakedQuad> out,
         float scorch
+    ) {
+        cutOuterQuad(quad, holes, out, scorch, 0f, 0);
+    }
+
+    /**
+     * 对单个原始外表面 {@link BakedQuad} 按 {@code holes} 镂空裁剪，并支持叠加邻块崩毁导致的整面表面焦黑与羽化。
+     */
+    public static void cutOuterQuad(
+        @NotNull BakedQuad quad,
+        long @NotNull [] holes,
+        @NotNull List<BakedQuad> out,
+        float scorch,
+        float surfaceScorch,
+        int cleanNeighborMask
     ) {
         int[] src = quad.getVertices();
         if (src.length < 32 || (src.length & 3) != 0) {
@@ -259,13 +300,18 @@ public final class VoxelDamageMeshBuilder {
         }
 
         if (keptTotal == 0) return;
+        float effSurfScorch = Math.max(0f, Math.min(1f, surfaceScorch));
         if (keptTotal == cols * rows) {
-            out.add(quad);
+            if (effSurfScorch > 0.02f) {
+                tintScorchedOuterQuad(quad, effSurfScorch, cleanNeighborMask, out);
+            } else {
+                out.add(quad);
+            }
             return;
         }
 
         float effScorch = Math.max(0f, Math.min(1f, scorch));
-        if (effScorch <= 0.05f) {
+        if (effScorch <= 0.05f && effSurfScorch <= 0.02f) {
             emitSlicedRows(quad, src, stride, cols, rows, keepRows, 1f, 1f, 1f, out);
             return;
         }
@@ -298,19 +344,194 @@ public final class VoxelDamageMeshBuilder {
             if (r2 != 0) anyRim2 = true;
         }
 
-        emitSlicedRows(quad, src, stride, cols, rows, cleanRows, 1f, 1f, 1f, out);
+        float baseR = 1f - INTERIOR_SCORCH_R * effSurfScorch;
+        float baseG = 1f - INTERIOR_SCORCH_G * effSurfScorch;
+        float baseB = 1f - INTERIOR_SCORCH_B * effSurfScorch;
+        emitSlicedRows(quad, src, stride, cols, rows, cleanRows, baseR, baseG, baseB, out);
         if (anyRim2) {
             emitSlicedRows(
                 quad, src, stride, cols, rows, rim2Rows,
-                1f - 0.18f * effScorch, 1f - 0.21f * effScorch, 1f - 0.24f * effScorch, out
+                Math.min(baseR, 1f - 0.18f * effScorch),
+                Math.min(baseG, 1f - 0.21f * effScorch),
+                Math.min(baseB, 1f - 0.24f * effScorch), out
             );
         }
         if (anyRim1) {
             emitSlicedRows(
                 quad, src, stride, cols, rows, rim1Rows,
-                1f - 0.38f * effScorch, 1f - 0.43f * effScorch, 1f - 0.47f * effScorch, out
+                Math.min(baseR, 1f - 0.38f * effScorch),
+                Math.min(baseG, 1f - 0.43f * effScorch),
+                Math.min(baseB, 1f - 0.47f * effScorch), out
             );
         }
+    }
+
+    /**
+     * 对整块裸露外表面 {@link BakedQuad} 施加与内壁一致的焦黑着色，并在触及未受损实心邻块的切向边界
+     * 做 6 微体素平滑羽化（用于爆炸核心或崩毁块后方裸露的完整方块外表面）。
+     */
+    public static void tintScorchedOuterQuad(
+        @NotNull BakedQuad quad,
+        float scorch,
+        int cleanNeighborMask,
+        @NotNull List<BakedQuad> out
+    ) {
+        float effScorch = Math.max(0f, Math.min(1f, scorch));
+        if (effScorch <= 0.02f) {
+            out.add(quad);
+            return;
+        }
+        int[] src = quad.getVertices();
+        if (src.length < 32 || (src.length & 3) != 0) {
+            out.add(quad);
+            return;
+        }
+        int stride = src.length >>> 2;
+        Direction face = quad.getDirection();
+        int tangentClean = tangentCleanBits(face, cleanNeighborMask);
+        if (tangentClean == 0) {
+            out.add(sliceQuad(
+                quad, src, stride, 0f, 0f, 1f, 1f, true,
+                1f - INTERIOR_SCORCH_R * effScorch,
+                1f - INTERIOR_SCORCH_G * effScorch,
+                1f - INTERIOR_SCORCH_B * effScorch
+            ));
+            return;
+        }
+
+        float[] cuts = {0f, SCORCH_FEATHER_SPAN, 1f - SCORCH_FEATHER_SPAN, 1f};
+        for (int ti = 0; ti < 3; ti++) {
+            float t0 = cuts[ti];
+            float t1 = cuts[ti + 1];
+            for (int si = 0; si < 3; si++) {
+                float s0 = cuts[si];
+                float s1 = cuts[si + 1];
+                out.add(sliceQuadFeathered(quad, src, stride, s0, t0, s1, t1, face, effScorch, tangentClean));
+            }
+        }
+    }
+
+    /**
+     * 对穿孔邻块背后补绘的外表面 {@link BakedQuad} 仅在被邻块孔洞投影覆盖的微体素区域施加焦黑与 1 格软边，
+     * 消除挖穿方块后露出的背后冷白平面断层。
+     */
+    public static void tintRevealedThroughHoleQuad(
+        @NotNull BakedQuad quad,
+        int @NotNull [] exposedHoleRows,
+        float scorch,
+        @NotNull List<BakedQuad> out
+    ) {
+        float effScorch = Math.max(0f, Math.min(1f, scorch));
+        if (effScorch <= 0.02f) {
+            out.add(quad);
+            return;
+        }
+        int[] src = quad.getVertices();
+        if (src.length < 32 || (src.length & 3) != 0) {
+            out.add(quad);
+            return;
+        }
+        int stride = src.length >>> 2;
+        Direction face = quad.getDirection();
+        Direction.Axis axis = face.getAxis();
+
+        float x0 = readFloat(src, 0, 0), y0 = readFloat(src, 0, 1), z0 = readFloat(src, 0, 2);
+        float x1 = readFloat(src, stride, 0), y1 = readFloat(src, stride, 1), z1 = readFloat(src, stride, 2);
+        float x2 = readFloat(src, stride * 2, 0), y2 = readFloat(src, stride * 2, 1), z2 = readFloat(src, stride * 2, 2);
+        float x3 = readFloat(src, stride * 3, 0), y3 = readFloat(src, stride * 3, 1), z3 = readFloat(src, stride * 3, 2);
+
+        int cols = quantizeEdgeCells(x1 - x0, y1 - y0, z1 - z0);
+        int rows = quantizeEdgeCells(x3 - x0, y3 - y0, z3 - z0);
+        int fullRowBits = (1 << cols) - 1;
+        float invCols = 1f / cols;
+        float invRows = 1f / rows;
+
+        MeshScratch scratch = SCRATCH.get();
+        int[] hitRows = scratch.holeRows;
+        boolean anyHit = false;
+        for (int r = 0; r < rows; r++) {
+            float t = (r + 0.5f) * invRows;
+            float omt = 1f - t;
+            int rowMask = 0;
+            for (int c = 0; c < cols; c++) {
+                float s = (c + 0.5f) * invCols;
+                float oms = 1f - s;
+                float px = omt * (oms * x0 + s * x1) + t * (oms * x3 + s * x2);
+                float py = omt * (oms * y0 + s * y1) + t * (oms * y3 + s * y2);
+                float pz = omt * (oms * z0 + s * z1) + t * (oms * z3 + s * z2);
+                int u = axis == Direction.Axis.X ? toVoxelCoord(pz) : toVoxelCoord(px);
+                int v = axis == Direction.Axis.Y ? toVoxelCoord(pz) : toVoxelCoord(py);
+                if ((exposedHoleRows[v] & (1 << u)) != 0) {
+                    rowMask |= (1 << c);
+                    anyHit = true;
+                }
+            }
+            hitRows[r] = rowMask;
+        }
+        if (!anyHit) {
+            out.add(quad);
+            return;
+        }
+
+        int[] dilate1 = scratch.dilate1;
+        dilate8BitRows(hitRows, dilate1, rows, fullRowBits);
+        int[] rim1Rows = scratch.rim1Rows;
+        int[] cleanRows = scratch.cleanRows;
+        boolean anyRim = false;
+        boolean anyClean = false;
+        for (int r = 0; r < rows; r++) {
+            int hit = hitRows[r];
+            int r1 = dilate1[r] & ~hit;
+            int cl = fullRowBits & ~(hit | r1);
+            rim1Rows[r] = r1;
+            cleanRows[r] = cl;
+            if (r1 != 0) anyRim = true;
+            if (cl != 0) anyClean = true;
+        }
+
+        if (anyClean) {
+            emitSlicedRows(quad, src, stride, cols, rows, cleanRows, 1f, 1f, 1f, out);
+        }
+        if (anyRim) {
+            emitSlicedRows(
+                quad, src, stride, cols, rows, rim1Rows,
+                1f - INTERIOR_SCORCH_R * 0.55f * effScorch,
+                1f - INTERIOR_SCORCH_G * 0.55f * effScorch,
+                1f - INTERIOR_SCORCH_B * 0.55f * effScorch,
+                out
+            );
+        }
+        emitSlicedRows(
+            quad, src, stride, cols, rows, hitRows,
+            1f - INTERIOR_SCORCH_R * effScorch,
+            1f - INTERIOR_SCORCH_G * effScorch,
+            1f - INTERIOR_SCORCH_B * effScorch,
+            out
+        );
+    }
+
+    /**
+     * 提取空洞位图 {@code holes} 落在指定外边界面 {@code face} 上的 16 行掩码（行索引 {@code v}，位索引 {@code u}）。
+     * 若该边界面没有任何空洞位则返回 {@code null}。
+     */
+    public static int @Nullable [] extractBoundaryHoleRows(long @NotNull [] holes, @NotNull Direction face) {
+        Direction.Axis axis = face.getAxis();
+        int layer = face.getAxisDirection() == Direction.AxisDirection.POSITIVE ? N - 1 : 0;
+        int[] rows = null;
+        for (int v = 0; v < N; v++) {
+            int rowMask = 0;
+            for (int u = 0; u < N; u++) {
+                int idx = outerFaceVoxelIndex(axis, layer, u, v);
+                if (VoxelBitMath.isBitSet(holes, idx)) {
+                    rowMask |= (1 << u);
+                }
+            }
+            if (rowMask != 0) {
+                if (rows == null) rows = new int[N];
+                rows[v] = rowMask;
+            }
+        }
+        return rows;
     }
 
     /**
@@ -432,9 +653,28 @@ public final class VoxelDamageMeshBuilder {
         long @NotNull [] deltaHoles,
         int exposedOuterFaceMask
     ) {
+        return extractHeatQuads(solid, allHoles, deltaHoles, exposedOuterFaceMask, 0, 0, 0, null);
+    }
+
+    /**
+     * 从本次新挖增量 {@code deltaHoles} 提取已合并的红热发光四边形（块局部坐标 {@code [0, 1]}），
+     * 按世界坐标到 {@code origin} 的径向距离与空间起伏计算逐面片 {@code heatFactor}，打包为单个紧凑原始
+     * {@code float[]}（每面片 {@link VoxelHeatOverlayRenderer#FLOATS_PER_QUAD} 个浮点，零面片对象分配）。
+     */
+    public static float @NotNull [] extractHeatQuads(
+        long @NotNull [] solid,
+        long @NotNull [] allHoles,
+        long @NotNull [] deltaHoles,
+        int exposedOuterFaceMask,
+        int blockX,
+        int blockY,
+        int blockZ,
+        @Nullable Vec3 origin
+    ) {
         MeshScratch scratch = SCRATCH.get();
         scratch.heatLen = 0;
         int[] planeRowMasks = scratch.planeRowMasks;
+        int maxStrip = origin != null ? MAX_GRADIENT_HEAT_STRIP : N;
 
         // 1) 腔体内壁红热面
         for (Direction face : DIRECTIONS) {
@@ -443,18 +683,13 @@ public final class VoxelDamageMeshBuilder {
 
             Direction.Axis axis = face.getAxis();
             boolean positive = face.getAxisDirection() == Direction.AxisDirection.POSITIVE;
-            float faceWeight = switch (face) {
-                case UP -> 1.00f;
-                case NORTH, SOUTH -> 0.92f;
-                case EAST, WEST -> 0.86f;
-                case DOWN -> 0.80f;
-            };
+            float faceWeight = heatFaceWeight(face);
 
             while (nonEmptyPlanes != 0) {
                 int p = Integer.numberOfTrailingZeros(nonEmptyPlanes);
                 nonEmptyPlanes &= (nonEmptyPlanes - 1);
                 float planePos = p * INV_N + (positive ? HEAT_NORMAL_OFFSET : -HEAT_NORMAL_OFFSET);
-                emitHotStrips(axis, planePos, planeRowMasks, p << 4, faceWeight, scratch);
+                emitHotStrips(axis, planePos, planeRowMasks, p << 4, faceWeight, blockX, blockY, blockZ, origin, maxStrip, scratch);
             }
         }
 
@@ -502,11 +737,108 @@ public final class VoxelDamageMeshBuilder {
                 if (!anyRim) continue;
 
                 float planePos = positive ? (1f + HEAT_NORMAL_OFFSET) : -HEAT_NORMAL_OFFSET;
-                emitHotStrips(axis, planePos, rimRows, 0, 0.58f, scratch);
+                emitHotStrips(axis, planePos, rimRows, 0, 0.58f, blockX, blockY, blockZ, origin, maxStrip, scratch);
             }
         }
 
         return scratch.heatLen == 0 ? EMPTY_FLOAT_ARRAY : Arrays.copyOf(scratch.heatBuf, scratch.heatLen);
+    }
+
+    /**
+     * 将穿孔源块 {@code srcDelta} 触及边界 {@code srcToNb} 的 16×16 洞口投影到紧贴邻块仍为实心的朝向面上，
+     * 生成与洞口严丝合缝的红热接力面片（用于消除挖穿后背后完整方块的冷色断层）。
+     */
+    public static float @NotNull [] extractProjectedFaceHeatQuads(
+        long @NotNull [] neighborSolid,
+        long @Nullable [] neighborHoles,
+        long @NotNull [] sourceDelta,
+        @NotNull Direction sourceToNeighbor,
+        int nbX,
+        int nbY,
+        int nbZ,
+        @Nullable Vec3 origin
+    ) {
+        Direction nbFace = sourceToNeighbor.getOpposite();
+        Direction.Axis axis = nbFace.getAxis();
+        boolean nbPositive = nbFace.getAxisDirection() == Direction.AxisDirection.POSITIVE;
+        int nbLayer = nbPositive ? N - 1 : 0;
+        int srcLayer = nbPositive ? 0 : N - 1;
+
+        MeshScratch scratch = SCRATCH.get();
+        scratch.heatLen = 0;
+        int[] rowMasks = scratch.cleanRows;
+        boolean any = false;
+        for (int v = 0; v < N; v++) {
+            int row = 0;
+            for (int u = 0; u < N; u++) {
+                int srcIdx = outerFaceVoxelIndex(axis, srcLayer, u, v);
+                if (!VoxelBitMath.isBitSet(sourceDelta, srcIdx)) continue;
+                int nbIdx = outerFaceVoxelIndex(axis, nbLayer, u, v);
+                if (VoxelBitMath.isBitSet(neighborSolid, nbIdx)
+                    && (neighborHoles == null || !VoxelBitMath.isBitSet(neighborHoles, nbIdx))) {
+                    row |= (1 << u);
+                    any = true;
+                }
+            }
+            rowMasks[v] = row;
+        }
+        if (!any) return EMPTY_FLOAT_ARRAY;
+
+        float planePos = nbPositive ? (1f + HEAT_NORMAL_OFFSET) : -HEAT_NORMAL_OFFSET;
+        emitHotStrips(axis, planePos, rowMasks, 0, heatFaceWeight(nbFace), nbX, nbY, nbZ, origin, MAX_GRADIENT_HEAT_STRIP, scratch);
+        return scratch.heatLen == 0 ? EMPTY_FLOAT_ARRAY : Arrays.copyOf(scratch.heatBuf, scratch.heatLen);
+    }
+
+    /**
+     * 为因邻块崩毁或爆炸核心清空而暴露的指定外表面 {@code faceMask} 提取 1/4 格粒度的红热接力面片，
+     * 确保大块完整表面也能呈现连续的径向温度梯度与由外向内的异步冷却前沿。
+     */
+    public static float @NotNull [] extractSurfaceMarkHeatQuads(
+        long @NotNull [] solid,
+        long @Nullable [] holes,
+        int faceMask,
+        int blockX,
+        int blockY,
+        int blockZ,
+        @Nullable Vec3 origin
+    ) {
+        if (faceMask == 0) return EMPTY_FLOAT_ARRAY;
+        MeshScratch scratch = SCRATCH.get();
+        scratch.heatLen = 0;
+        int[] rowMasks = scratch.cleanRows;
+
+        for (Direction face : DIRECTIONS) {
+            if ((faceMask & (1 << face.get3DDataValue())) == 0) continue;
+            Direction.Axis axis = face.getAxis();
+            boolean positive = face.getAxisDirection() == Direction.AxisDirection.POSITIVE;
+            int layer = positive ? N - 1 : 0;
+            boolean any = false;
+            for (int v = 0; v < N; v++) {
+                int row = 0;
+                for (int u = 0; u < N; u++) {
+                    int idx = outerFaceVoxelIndex(axis, layer, u, v);
+                    if (VoxelBitMath.isBitSet(solid, idx)
+                        && (holes == null || !VoxelBitMath.isBitSet(holes, idx))) {
+                        row |= (1 << u);
+                        any = true;
+                    }
+                }
+                rowMasks[v] = row;
+            }
+            if (!any) continue;
+            float planePos = positive ? (1f + HEAT_NORMAL_OFFSET) : -HEAT_NORMAL_OFFSET;
+            emitHotStrips(axis, planePos, rowMasks, 0, heatFaceWeight(face), blockX, blockY, blockZ, origin, MAX_GRADIENT_HEAT_STRIP, scratch);
+        }
+        return scratch.heatLen == 0 ? EMPTY_FLOAT_ARRAY : Arrays.copyOf(scratch.heatBuf, scratch.heatLen);
+    }
+
+    private static float heatFaceWeight(Direction face) {
+        return switch (face) {
+            case UP -> 1.00f;
+            case NORTH, SOUTH -> 0.92f;
+            case EAST, WEST -> 0.86f;
+            case DOWN -> 0.80f;
+        };
     }
 
     /** 按内壁朝向与离块边缘的腔体深度计算轻度压暗系数（主方向光由原版 {@code shade=true} 提供，避免双重压暗）。 */
@@ -817,23 +1149,96 @@ public final class VoxelDamageMeshBuilder {
         return c * c * (3f - 2f * c);
     }
 
+    private static BakedQuad sliceQuadFeathered(
+        BakedQuad template,
+        int[] src,
+        int stride,
+        float s0, float t0, float s1, float t1,
+        Direction face,
+        float effScorch,
+        int tangentClean
+    ) {
+        Direction.Axis axis = face.getAxis();
+        boolean cleanUNeg = (tangentClean & 1) != 0;
+        boolean cleanUPos = (tangentClean & 2) != 0;
+        boolean cleanVNeg = (tangentClean & 4) != 0;
+        boolean cleanVPos = (tangentClean & 8) != 0;
+
+        int[] dst = src.clone();
+        for (int corner = 0; corner < 4; corner++) {
+            float s = (corner == 1 || corner == 2) ? s1 : s0;
+            float t = (corner >= 2) ? t1 : t0;
+            float oms = 1f - s;
+            float omt = 1f - t;
+            float w0 = oms * omt;
+            float w1 = s * omt;
+            float w2 = s * t;
+            float w3 = oms * t;
+
+            float px = weighted4(src, stride, 0, w0, w1, w2, w3);
+            float py = weighted4(src, stride, 1, w0, w1, w2, w3);
+            float pz = weighted4(src, stride, 2, w0, w1, w2, w3);
+
+            float uCoord = axis == Direction.Axis.X ? pz : px;
+            float vCoord = axis == Direction.Axis.Y ? pz : py;
+            float fu = 1f;
+            if (cleanUNeg && uCoord < SCORCH_FEATHER_SPAN) {
+                fu = Math.min(fu, smoothstep01(uCoord / SCORCH_FEATHER_SPAN));
+            }
+            if (cleanUPos && uCoord > 1f - SCORCH_FEATHER_SPAN) {
+                fu = Math.min(fu, smoothstep01((1f - uCoord) / SCORCH_FEATHER_SPAN));
+            }
+            float fv = 1f;
+            if (cleanVNeg && vCoord < SCORCH_FEATHER_SPAN) {
+                fv = Math.min(fv, smoothstep01(vCoord / SCORCH_FEATHER_SPAN));
+            }
+            if (cleanVPos && vCoord > 1f - SCORCH_FEATHER_SPAN) {
+                fv = Math.min(fv, smoothstep01((1f - vCoord) / SCORCH_FEATHER_SPAN));
+            }
+            float vScorch = effScorch * fu * fv;
+
+            int off = corner * stride;
+            dst[off] = Float.floatToRawIntBits(px);
+            dst[off + 1] = Float.floatToRawIntBits(py);
+            dst[off + 2] = Float.floatToRawIntBits(pz);
+            int abgr = dst[off + 3];
+            int r = clampByte(Math.round((abgr & 0xFF) * (1f - INTERIOR_SCORCH_R * vScorch)));
+            int g = clampByte(Math.round(((abgr >>> 8) & 0xFF) * (1f - INTERIOR_SCORCH_G * vScorch)));
+            int b = clampByte(Math.round(((abgr >>> 16) & 0xFF) * (1f - INTERIOR_SCORCH_B * vScorch)));
+            dst[off + 3] = (abgr & 0xFF000000) | r | (g << 8) | (b << 16);
+            dst[off + 4] = Float.floatToRawIntBits(weighted4(src, stride, 4, w0, w1, w2, w3));
+            dst[off + 5] = Float.floatToRawIntBits(weighted4(src, stride, 5, w0, w1, w2, w3));
+        }
+        return new BakedQuad(
+            dst, template.getTintIndex(), template.getDirection(), template.getSprite(),
+            template.isShade(), template.hasAmbientOcclusion()
+        );
+    }
+
     private static void emitHotStrips(
         Direction.Axis axis,
         float planePos,
         int[] rowMasks,
         int baseOffset,
         float faceWeight,
+        int blockX,
+        int blockY,
+        int blockZ,
+        @Nullable Vec3 origin,
+        int maxStripLen,
         MeshScratch scratch
     ) {
+        int cap = Math.max(1, Math.min(N, maxStripLen));
         for (int r = 0; r < N; r++) {
             int mask;
             while ((mask = rowMasks[baseOffset + r]) != 0) {
                 int col = Integer.numberOfTrailingZeros(mask);
-                int spanCols = Integer.numberOfTrailingZeros(~(mask >>> col));
+                int spanCols = Math.min(cap, Integer.numberOfTrailingZeros(~(mask >>> col)));
                 int runBits = ((1 << spanCols) - 1) << col;
 
                 int spanRows = 1;
-                while (r + spanRows < N && (rowMasks[baseOffset + r + spanRows] & runBits) == runBits) {
+                while (spanRows < cap && r + spanRows < N
+                    && (rowMasks[baseOffset + r + spanRows] & runBits) == runBits) {
                     spanRows++;
                 }
                 for (int dr = 0; dr < spanRows; dr++) {
@@ -844,15 +1249,24 @@ public final class VoxelDamageMeshBuilder {
                 float v0 = r * INV_N;
                 float u1 = (col + spanCols) * INV_N;
                 float v1 = (r + spanRows) * INV_N;
+                float uMid = (u0 + u1) * 0.5f;
+                float vMid = (v0 + v1) * 0.5f;
+                double wx, wy, wz;
+                switch (axis) {
+                    case X -> { wx = blockX + planePos; wy = blockY + vMid; wz = blockZ + uMid; }
+                    case Y -> { wx = blockX + uMid; wy = blockY + planePos; wz = blockZ + vMid; }
+                    default -> { wx = blockX + uMid; wy = blockY + vMid; wz = blockZ + planePos; }
+                }
+                float heatFactor = VoxelCarveMath.radialHeatFactor(origin, wx, wy, wz);
                 switch (axis) {
                     case X -> scratch.pushHeatQuad(
-                        planePos, v0, u0, planePos, v1, u0, planePos, v1, u1, planePos, v0, u1, faceWeight
+                        planePos, v0, u0, planePos, v1, u0, planePos, v1, u1, planePos, v0, u1, faceWeight, heatFactor
                     );
                     case Y -> scratch.pushHeatQuad(
-                        u0, planePos, v0, u0, planePos, v1, u1, planePos, v1, u1, planePos, v0, faceWeight
+                        u0, planePos, v0, u0, planePos, v1, u1, planePos, v1, u1, planePos, v0, faceWeight, heatFactor
                     );
                     case Z -> scratch.pushHeatQuad(
-                        u0, v0, planePos, u0, v1, planePos, u1, v1, planePos, u1, v0, planePos, faceWeight
+                        u0, v0, planePos, u0, v1, planePos, u1, v1, planePos, u1, v0, planePos, faceWeight, heatFactor
                     );
                 }
             }

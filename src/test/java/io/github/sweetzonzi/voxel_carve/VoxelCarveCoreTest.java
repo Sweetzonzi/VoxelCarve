@@ -543,10 +543,15 @@ class VoxelCarveCoreTest {
         assertEquals(3, renderer.activePatchCount());
         renderer.removeBlock(1, 64, 2);
         assertEquals(1, renderer.activePatchCount());
-        for (int i = 0; i < 200; i++) {
+        for (int i = 0; i < 360; i++) {
             renderer.addPatch(i, 64, 0, heatQuads, 0.8f);
         }
-        assertEquals(160, renderer.activePatchCount());
+        assertEquals(320, renderer.activePatchCount());
+        renderer.clear();
+        // 同块同面短窗表面接力贴片去重验证
+        renderer.addSurfacePatch(2, 64, 2, 0x04, heatQuads, 0.7f);
+        renderer.addSurfacePatch(2, 64, 2, 0x04, heatQuads, 0.7f);
+        assertEquals(1, renderer.activePatchCount());
         renderer.clear();
         assertEquals(0, renderer.activePatchCount());
     }
@@ -691,6 +696,72 @@ class VoxelCarveCoreTest {
         chunk.entries.remove(posC);
         assertEquals(Long.MAX_VALUE, chunk.recomputeEarliestRecoverAt());
         assertEquals(Long.MAX_VALUE, chunk.earliestRecoverAt);
+    }
+
+    @Test
+    void surfaceMarkRoundTripsCompactly() {
+        short[] indices = {5, 42, 1024};
+        byte[] masks = {0x01, 0x15, 0x3F};
+        SectionVoxelOpsPayload payload = new SectionVoxelOpsPayload(
+            SectionPos.of(1, -2, 3),
+            List.of(new SectionVoxelOpsPayload.Op.SurfaceMark(10.5, -20.25, 30.75, indices, masks, (byte) 0xBC))
+        );
+        FriendlyByteBuf buf = new FriendlyByteBuf(Unpooled.buffer());
+        SectionVoxelOpsPayload.STREAM_CODEC.encode(buf, payload);
+        assertTrue(buf.readableBytes() < 64, "3 块表面焦痕/红热原语应小于 64 字节，实际=" + buf.readableBytes());
+        SectionVoxelOpsPayload decoded = SectionVoxelOpsPayload.STREAM_CODEC.decode(buf);
+        assertEquals(1, decoded.ops().size());
+        var sm = (SectionVoxelOpsPayload.Op.SurfaceMark) decoded.ops().get(0);
+        assertEquals(10.5, sm.originX(), 1e-6);
+        assertEquals(-20.25, sm.originY(), 1e-6);
+        assertEquals(30.75, sm.originZ(), 1e-6);
+        assertEquals((byte) 0xBC, sm.styleByte());
+        assertArrayEquals(indices, sm.localIndices());
+        assertArrayEquals(masks, sm.faceMasks());
+    }
+
+    @Test
+    void radialHeatAndAsynchronousCoolingShrinkInward() {
+        Vec3 origin = new Vec3(0.5, 0.5, 0.5);
+        float nearFactor = VoxelCarveMath.radialHeatFactor(origin, 0.6, 0.5, 0.5);
+        float midFactor = VoxelCarveMath.radialHeatFactor(origin, 2.3, 0.5, 0.5);
+        float farFactor = VoxelCarveMath.radialHeatFactor(origin, 4.2, 0.5, 0.5);
+        assertTrue(nearFactor > midFactor, "近爆心热度应高于中圈: " + nearFactor + " vs " + midFactor);
+        assertTrue(midFactor > farFactor, "中圈热度应高于外缘: " + midFactor + " vs " + farFactor);
+        assertTrue(farFactor >= 0.22f && nearFactor <= 1.15f);
+
+        // 在 elapsedNorm = 0.72 时，低热度外缘已彻底熄灭（0），高热度坑芯仍在发光
+        float rimTempMid = VoxelHeatOverlayRenderer.localQuadTemp(0.82f, 0.42f, 0.72f);
+        float coreTempMid = VoxelHeatOverlayRenderer.localQuadTemp(0.82f, 1.05f, 0.72f);
+        assertEquals(0f, rimTempMid, 1e-6f);
+        assertTrue(coreTempMid > 0.10f, "坑芯在 0.72 时刻应仍保持余温，实际=" + coreTempMid);
+        assertEquals(0f, VoxelHeatOverlayRenderer.localQuadTemp(0.82f, 1.05f, 1.0f), 1e-6f);
+    }
+
+    @Test
+    void projectedAndSurfaceMarkHeatQuadsProduce14FloatEntries() {
+        long[] srcDelta = new long[VoxelBitMath.WORD_COUNT];
+        for (int y = 4; y < 12; y++) {
+            for (int z = 4; z < 12; z++) {
+                VoxelBitMath.setBit(srcDelta, 15, y, z);
+            }
+        }
+        Vec3 origin = new Vec3(0.5, 0.5, 0.5);
+        float[] proj = VoxelDamageMeshBuilder.extractProjectedFaceHeatQuads(
+            VoxelBitMath.FULL_BLOCK_MASK, null, srcDelta, Direction.EAST, 1, 0, 0, origin
+        );
+        assertTrue(proj.length >= VoxelHeatOverlayRenderer.FLOATS_PER_QUAD);
+        assertEquals(0, proj.length % VoxelHeatOverlayRenderer.FLOATS_PER_QUAD);
+
+        float[] surf = VoxelDamageMeshBuilder.extractSurfaceMarkHeatQuads(
+            VoxelBitMath.FULL_BLOCK_MASK, null, 1 << Direction.UP.get3DDataValue(), 0, -1, 0, origin
+        );
+        // 1/4 格细分下完整一面应拆成 4x4 = 16 个面片以支持面内平滑径向冷却
+        assertEquals(16 * VoxelHeatOverlayRenderer.FLOATS_PER_QUAD, surf.length);
+        for (int off = 0; off < surf.length; off += VoxelHeatOverlayRenderer.FLOATS_PER_QUAD) {
+            float hf = surf[off + 13];
+            assertTrue(hf >= 0.22f && hf <= 1.15f, "heatFactor 越界: " + hf);
+        }
     }
 
     private static void clearBit(long[] mask, int idx) {

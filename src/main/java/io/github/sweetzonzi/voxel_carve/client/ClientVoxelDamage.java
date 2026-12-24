@@ -3,6 +3,7 @@ package io.github.sweetzonzi.voxel_carve.client;
 import io.github.sweetzonzi.voxel_carve.api.VoxelCarveProfile;
 import io.github.sweetzonzi.voxel_carve.core.LevelVoxelDamageManager;
 import io.github.sweetzonzi.voxel_carve.core.VoxelBitMath;
+import io.github.sweetzonzi.voxel_carve.core.VoxelCarveMath;
 import io.github.sweetzonzi.voxel_carve.core.VoxelDamageSettings;
 import io.github.sweetzonzi.voxel_carve.network.VoxelCarveReplay;
 import io.github.sweetzonzi.voxel_carve.core.VoxelHalfCollision;
@@ -87,6 +88,27 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
         }
     }
 
+    /**
+     * 纯表面焦痕轻量快照（用于邻块崩毁或爆炸核心清空后新暴露的完整方块外表面；不持位图、不落盘）。
+     */
+    public static final class SurfaceScorch {
+        /** 被熏黑的 6-bit 外表面掩码（bit {@code dir.get3DDataValue()}）。 */
+        public final int faceMask;
+        /** 静态焦黑等级（范围 {@code 1..15}）。 */
+        public final int scorchLevel;
+        /** 附着时的方块状态引用，方块被替换/破坏时自动失效。 */
+        public final BlockState expectedState;
+        /** 下一次按恢复节拍自然淡出的客户端 tick（永久模式为 {@link Integer#MAX_VALUE}）。 */
+        public final int nextFadeTick;
+
+        public SurfaceScorch(int faceMask, int scorchLevel, BlockState expectedState, int nextFadeTick) {
+            this.faceMask = faceMask;
+            this.scorchLevel = scorchLevel;
+            this.expectedState = expectedState;
+            this.nextFadeTick = nextFadeTick;
+        }
+    }
+
     private static final int MAX_DEBRIS_PARTICLES_PER_TICK = 28;
     private static final int MAX_SOUNDS_PER_WINDOW = 2;
     private static final int SOUND_WINDOW_TICKS = 2;
@@ -98,6 +120,7 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
     private static final int[] PRUNE_DZ = {0, 0, 0, 0, -1, 1};
 
     private final ConcurrentHashMap<Long, ConcurrentHashMap<Integer, ClientBlockDamage>> sections = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Long, ConcurrentHashMap<Integer, SurfaceScorch>> surfaceScorches = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, Integer> affectedSectionCounts = new ConcurrentHashMap<>();
     /** 预计算的邻块暴露面掩码（{@code BlockPos.asLong() -> 6-bit mask}，bit {@code face.get3DDataValue()} 表示该面朝向一个受损邻块）。 */
     private final ConcurrentHashMap<Long, Integer> exposedNeighborFaces = new ConcurrentHashMap<>();
@@ -147,6 +170,23 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
         ConcurrentHashMap<Integer, ClientBlockDamage> secMap = sections.get(SectionPos.asLong(pos));
         if (secMap == null) return null;
         return secMap.get(VoxelBitMath.sectionLocalIndex(pos.getX() & 15, pos.getY() & 15, pos.getZ() & 15));
+    }
+
+    /**
+     * 读取指定方块的纯表面焦痕快照（任意线程安全）。
+     */
+    public @Nullable SurfaceScorch getSurfaceScorch(@NotNull BlockPos pos) {
+        if (surfaceScorches.isEmpty()) return null;
+        ConcurrentHashMap<Integer, SurfaceScorch> secMap = surfaceScorches.get(SectionPos.asLong(pos));
+        if (secMap == null) return null;
+        return secMap.get(VoxelBitMath.sectionLocalIndex(pos.getX() & 15, pos.getY() & 15, pos.getZ() & 15));
+    }
+
+    /**
+     * 判断指定方块是否带有微体素空洞损伤或表面焦痕（用于切向羽化判定，任意线程安全）。
+     */
+    public boolean hasDamageOrSurfaceScorch(@NotNull BlockPos pos) {
+        return get(pos) != null || getSurfaceScorch(pos) != null;
     }
 
     /**
@@ -256,6 +296,7 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
             mutablePos.set(baseX + lx, baseY + ly, baseZ + lz);
 
             if (entry.trimmedMask().length == 0) {
+                clearSurfaceScorch(secLong, localIdx, mutablePos);
                 ConcurrentHashMap<Integer, ClientBlockDamage> secMap = sections.get(secLong);
                 ClientBlockDamage removed = secMap != null ? secMap.remove(localIdx) : null;
                 if (removed != null) {
@@ -317,17 +358,17 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
         for (SectionVoxelOpsPayload.Op op : payload.ops()) {
             if (op instanceof SectionVoxelOpsPayload.Op.ClearBlocks cb) {
                 ConcurrentHashMap<Integer, ClientBlockDamage> secMap = sections.get(secLong);
-                if (secMap == null) continue;
                 boolean anyCollisionChanged = false;
                 for (short rawIdx : cb.localIndices()) {
                     int localIdx = rawIdx & 0xFFF;
-                    ClientBlockDamage removed = secMap.remove(localIdx);
+                    mutablePos.set(
+                        baseX + (localIdx & 15),
+                        baseY + ((localIdx >>> 4) & 15),
+                        baseZ + ((localIdx >>> 8) & 15)
+                    );
+                    clearSurfaceScorch(secLong, localIdx, mutablePos);
+                    ClientBlockDamage removed = secMap != null ? secMap.remove(localIdx) : null;
                     if (removed != null) {
-                        mutablePos.set(
-                            baseX + (localIdx & 15),
-                            baseY + ((localIdx >>> 4) & 15),
-                            baseZ + ((localIdx >>> 8) & 15)
-                        );
                         adjustAffectedSections(mutablePos, -1);
                         VoxelHeatOverlayRenderer.INSTANCE.removeBlock(mutablePos);
                         markSectionDirtyForRebuild(secLong, mutablePos);
@@ -337,9 +378,43 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
                         }
                     }
                 }
-                if (secMap.isEmpty()) sections.remove(secLong, secMap);
+                if (secMap != null && secMap.isEmpty()) sections.remove(secLong, secMap);
                 if (anyCollisionChanged) {
                     LevelVoxelDamageManager.notifyClientCollisionChanged(level, secPos);
+                }
+            } else if (op instanceof SectionVoxelOpsPayload.Op.SurfaceMark sm) {
+                Vec3 origin = new Vec3(sm.originX(), sm.originY(), sm.originZ());
+                int baseScorch = VoxelCarveProfile.unpackScorchLevel(sm.styleByte());
+                float heat = VoxelCarveProfile.unpackHeat(sm.styleByte());
+                int n = Math.min(sm.localIndices().length, sm.faceMasks().length);
+                for (int i = 0; i < n; i++) {
+                    int localIdx = sm.localIndices()[i] & 0xFFF;
+                    int faceMask = sm.faceMasks()[i] & 0x3F;
+                    if (faceMask == 0) continue;
+                    int bx = baseX + (localIdx & 15);
+                    int by = baseY + ((localIdx >>> 4) & 15);
+                    int bz = baseZ + ((localIdx >>> 8) & 15);
+                    mutablePos.set(bx, by, bz);
+                    BlockState state = level.getBlockState(mutablePos);
+                    if (state.isAir() || LevelVoxelDamageManager.isColdSurfaceBlock(state)) continue;
+                    VoxelSolidMaskCache.Entry solidEntry = VoxelSolidMaskCache.get(state);
+                    if (solidEntry.solidCount <= 0) continue;
+
+                    if (baseScorch > 0) {
+                        int blockScorch = VoxelCarveMath.radialScorchLevel(origin, mutablePos, baseScorch);
+                        if (blockScorch > 0) {
+                            applyClientSurfaceScorch(secLong, localIdx, mutablePos, faceMask, blockScorch, state);
+                        }
+                    }
+                    if (heat > 0.03f) {
+                        ClientBlockDamage selfDmg = get(mutablePos);
+                        float[] quadData = VoxelDamageMeshBuilder.extractSurfaceMarkHeatQuads(
+                            solidEntry.mask, selfDmg != null ? selfDmg.holes : null, faceMask, bx, by, bz, origin
+                        );
+                        if (quadData.length >= VoxelHeatOverlayRenderer.FLOATS_PER_QUAD) {
+                            VoxelHeatOverlayRenderer.INSTANCE.addSurfacePatch(bx, by, bz, faceMask, quadData, heat);
+                        }
+                    }
                 }
             } else if (op instanceof SectionVoxelOpsPayload.Op.Carve s) {
                 VoxelCarveReplay replay = new VoxelCarveReplay(s);
@@ -391,7 +466,7 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
                     }
                 }
                 if (heatCount > 0) {
-                    emitHeatPatches(level, secLong, baseX, baseY, baseZ, heatLocalIndices, heatDeltas, heatCount, heat, mutablePos);
+                    emitHeatPatches(level, secLong, baseX, baseY, baseZ, heatLocalIndices, heatDeltas, heatCount, heat, replay.origin(), mutablePos);
                 }
                 if (bestState != null && batchCarved > 0) {
                     playCarveSound(mc, level, bestState, bestX, bestY, bestZ, batchCarved);
@@ -519,7 +594,8 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
 
     private void emitHeatPatches(
         Level level, long secLong, int baseX, int baseY, int baseZ,
-        int[] localIndices, long[][] deltas, int count, float heat, BlockPos.MutableBlockPos mutablePos
+        int[] localIndices, long[][] deltas, int count, float heat, @Nullable Vec3 origin,
+        BlockPos.MutableBlockPos mutablePos
     ) {
         ConcurrentHashMap<Integer, ClientBlockDamage> secMap = sections.get(secLong);
         if (secMap == null) return;
@@ -539,16 +615,95 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
 
             int exposedMask = 0;
             for (Direction dir : DIRECTIONS) {
-                neighborCursor.set(bx + dir.getStepX(), by + dir.getStepY(), bz + dir.getStepZ());
+                int nx = bx + dir.getStepX();
+                int ny = by + dir.getStepY();
+                int nz = bz + dir.getStepZ();
+                neighborCursor.set(nx, ny, nz);
                 BlockState nState = level.getBlockState(neighborCursor);
-                if (!nState.isSolidRender(level, neighborCursor) || get(neighborCursor) != null) {
+                ClientBlockDamage nDmg = get(neighborCursor);
+                if (!nState.isSolidRender(level, neighborCursor) || nDmg != null) {
                     exposedMask |= (1 << dir.get3DDataValue());
                 }
+                // 穿孔投影红热：当前块 delta 触及紧贴邻块边界时，将洞口直接投影到邻块实心朝向面
+                if (!nState.isAir() && !LevelVoxelDamageManager.isColdSurfaceBlock(nState)) {
+                    VoxelSolidMaskCache.Entry nSolid = VoxelSolidMaskCache.get(nState);
+                    if (nSolid.solidCount > 0) {
+                        float[] projQuads = VoxelDamageMeshBuilder.extractProjectedFaceHeatQuads(
+                            nSolid.mask, nDmg != null ? nDmg.holes : null, deltas[i], dir, nx, ny, nz, origin
+                        );
+                        if (projQuads.length >= VoxelHeatOverlayRenderer.FLOATS_PER_QUAD) {
+                            VoxelHeatOverlayRenderer.INSTANCE.addProjectedPatch(
+                                nx, ny, nz, 1 << dir.getOpposite().get3DDataValue(), projQuads, heat
+                            );
+                        }
+                    }
+                }
             }
-            float[] quadData =
-                VoxelDamageMeshBuilder.extractHeatQuads(solidEntry.mask, dmg.holes, deltas[i], exposedMask);
+            float[] quadData = VoxelDamageMeshBuilder.extractHeatQuads(
+                solidEntry.mask, dmg.holes, deltas[i], exposedMask, bx, by, bz, origin
+            );
             if (quadData.length >= VoxelHeatOverlayRenderer.FLOATS_PER_QUAD) {
                 VoxelHeatOverlayRenderer.INSTANCE.addPatch(bx, by, bz, quadData, heat);
+            }
+        }
+    }
+
+    private void applyClientSurfaceScorch(
+        long secLong, int localIdx, BlockPos pos, int faceMask, int scorchLevel, BlockState state
+    ) {
+        int delay = VoxelDamageSettings.recoveryDelayTicks();
+        int nextFade = delay > 0 ? tickCounter + delay : Integer.MAX_VALUE;
+        ConcurrentHashMap<Integer, SurfaceScorch> secMap =
+            surfaceScorches.computeIfAbsent(secLong, k -> new ConcurrentHashMap<>());
+        SurfaceScorch old = secMap.get(localIdx);
+        int mergedMask = (old != null && old.expectedState == state ? old.faceMask : 0) | faceMask;
+        int mergedLevel = Math.max(old != null && old.expectedState == state ? old.scorchLevel : 0, Math.min(15, scorchLevel));
+        secMap.put(localIdx, new SurfaceScorch(mergedMask, mergedLevel, state, nextFade));
+        if (old == null) {
+            addSectionCount(secLong, +1);
+        }
+        markSectionDirtyForRebuild(secLong, pos);
+    }
+
+    private void clearSurfaceScorch(long secLong, int localIdx, BlockPos pos) {
+        ConcurrentHashMap<Integer, SurfaceScorch> secMap = surfaceScorches.get(secLong);
+        if (secMap == null) return;
+        SurfaceScorch removed = secMap.remove(localIdx);
+        if (removed != null) {
+            addSectionCount(secLong, -1);
+            if (secMap.isEmpty()) surfaceScorches.remove(secLong, secMap);
+            markSectionDirtyForRebuild(secLong, pos);
+        }
+    }
+
+    private void tickSurfaceScorchFade() {
+        if (surfaceScorches.isEmpty() || (tickCounter % 10) != 0) return;
+        int delay = VoxelDamageSettings.recoveryDelayTicks();
+        if (delay <= 0) return;
+        int stepTicks = VoxelDamageSettings.recoveryStepTicks();
+        BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
+        for (Map.Entry<Long, ConcurrentHashMap<Integer, SurfaceScorch>> secEntry : surfaceScorches.entrySet()) {
+            long secLong = secEntry.getKey();
+            ConcurrentHashMap<Integer, SurfaceScorch> secMap = secEntry.getValue();
+            SectionPos secPos = SectionPos.of(secLong);
+            int baseX = secPos.minBlockX(), baseY = secPos.minBlockY(), baseZ = secPos.minBlockZ();
+            for (Map.Entry<Integer, SurfaceScorch> entry : secMap.entrySet()) {
+                SurfaceScorch ss = entry.getValue();
+                if (ss.nextFadeTick == Integer.MAX_VALUE || tickCounter < ss.nextFadeTick) continue;
+                int localIdx = entry.getKey();
+                cursor.set(baseX + (localIdx & 15), baseY + ((localIdx >>> 4) & 15), baseZ + ((localIdx >>> 8) & 15));
+                if (stepTicks <= 0 || ss.scorchLevel <= 1) {
+                    if (secMap.remove(localIdx, ss)) {
+                        addSectionCount(secLong, -1);
+                        markSectionDirtyForRebuild(secLong, cursor);
+                    }
+                } else {
+                    secMap.put(localIdx, new SurfaceScorch(ss.faceMask, ss.scorchLevel - 1, ss.expectedState, tickCounter + stepTicks));
+                    markSectionDirtyForRebuild(secLong, cursor);
+                }
+            }
+            if (secMap.isEmpty()) {
+                surfaceScorches.remove(secLong, secMap);
             }
         }
     }
@@ -618,6 +773,7 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
         tickCounter++;
         debrisParticlesThisTick = 0;
         VoxelHeatOverlayRenderer.INSTANCE.tickCoolingSmoke();
+        tickSurfaceScorchFade();
         if (pendingDirtySections.isEmpty()) return;
         int interval = Math.max(1, VoxelDamageSettings.clientRebuildIntervalTicks());
         if (tickCounter % interval != 0) return;
@@ -654,6 +810,10 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
         BlockPos.MutableBlockPos mutablePos = new BlockPos.MutableBlockPos();
         for (int sy = minSec; sy < maxSec; sy++) {
             long secLong = SectionPos.asLong(chunkPos.x, sy, chunkPos.z);
+            ConcurrentHashMap<Integer, SurfaceScorch> removedSurf = surfaceScorches.remove(secLong);
+            if (removedSurf != null && !removedSurf.isEmpty()) {
+                addSectionCount(secLong, -removedSurf.size());
+            }
             ConcurrentHashMap<Integer, ClientBlockDamage> removed = sections.remove(secLong);
             if (removed == null) continue;
             int baseX = chunkPos.getMinBlockX();
@@ -678,6 +838,7 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
     public void onLevelUnload(LevelEvent.Unload event) {
         if (!event.getLevel().isClientSide()) return;
         sections.clear();
+        surfaceScorches.clear();
         affectedSectionCounts.clear();
         exposedNeighborFaces.clear();
         pendingDirtySections.clear();
