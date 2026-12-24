@@ -42,6 +42,12 @@
 | ![Slow arrow passthrough showcase](docs/media/arrow_passthrough.gif) | ![Half-voxel breach walkthrough showcase](docs/media/half_voxel_walkthrough.gif) |
 | Unified passthrough for vanilla arrows & third-party raycast weapons | `2×2×2` half-voxel collision sill & lintel with zero suffocation and full sky light |
 
+### Shader Compatibility (`Sodium + Iris + BSL`, Identical Deterministic Breach)
+
+> Left: Vanilla Lighting (`Sodium 0.6.13`) | Right: Shaders Enabled (`Iris 1.8.8 + BSL v8.2.09`) — identical deterministic cavity & bore (`seed = 42`), demonstrating real-time 16³ micro-voxel shadows, through-hole sunlight projection, HDR blackbody bloom, and inward asynchronous cooling.
+
+![Vanilla vs Iris+BSL shader comparison](docs/media/shader_compat_bsl.gif)
+
 ## Features
 
 - **16³ Sub-Voxel Carving**: Sphere, single-block sphere, per-block variable-radius sphere shell, cylinder tunnel, and tapered cone carving with seamless cross-block 3D fractal roughness.
