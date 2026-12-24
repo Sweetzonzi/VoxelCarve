@@ -22,6 +22,8 @@ base {
 
 java.toolchain.languageVersion = JavaLanguageVersion.of(17)
 
+def gameTestRunDir = layout.buildDirectory.dir('gametest-run')
+
 legacyForge {
     version = "${minecraft_version}-${forge_version}"
 
@@ -33,22 +35,24 @@ legacyForge {
     runs {
         client {
             client()
+            gameDirectory = project.file('run')
             systemProperty 'forge.enabledGameTestNamespaces', project.mod_id
         }
 
         server {
             server()
+            gameDirectory = project.file('run')
             programArgument '--nogui'
             systemProperty 'forge.enabledGameTestNamespaces', project.mod_id
         }
 
         gameTestServer {
             type = "gameTestServer"
+            gameDirectory = project.file('build/gametest-run')
             systemProperty 'forge.enabledGameTestNamespaces', project.mod_id
         }
 
         configureEach {
-            gameDirectory = project.file('run')
             systemProperty 'forge.logging.markers', 'REGISTRIES'
             logLevel = org.slf4j.event.Level.DEBUG
         }
@@ -109,11 +113,39 @@ tasks.register('benchmark', Test) {
 // Forge 1.20.1 的 GameTest 从运行目录的 gameteststructures/*.snbt 读取结构模板
 def prepareGameTestStructures = tasks.register('prepareGameTestStructures', Copy) {
     from 'src/main/resources/data/voxel_carve/gameteststructures'
-    into layout.projectDirectory.dir('run/gameteststructures')
+    into gameTestRunDir.map { it.dir('gameteststructures') }
+}
+
+// Forge 1.20.1 的 GameTestServer 读 server.properties 建世界，固定在隔离的超平坦运行目录中执行
+def prepareGameTestEnvironment = tasks.register('prepareGameTestEnvironment') {
+    def runDirProvider = gameTestRunDir
+    outputs.upToDateWhen { false }
+    doLast {
+        File runDir = runDirProvider.get().asFile
+        runDir.mkdirs()
+        File worldDir = new File(runDir, 'world')
+        if (worldDir.exists()) {
+            worldDir.deleteDir()
+        }
+        new File(runDir, 'eula.txt').setText('eula=true\n', 'UTF-8')
+        new File(runDir, 'server.properties').setText([
+            'level-type=minecraft\\:flat',
+            'generator-settings={"biome":"minecraft:plains","layers":[{"block":"minecraft:bedrock","height":1},{"block":"minecraft:dirt","height":2},{"block":"minecraft:grass_block","height":1}],"structure_overrides":[]}',
+            'generate-structures=false',
+            'spawn-animals=false',
+            'spawn-monsters=false',
+            'spawn-npcs=false',
+            'online-mode=false'
+        ].join('\n') + '\n', 'UTF-8')
+    }
 }
 
 tasks.named('runGameTestServer') {
-    dependsOn prepareGameTestStructures
+    dependsOn prepareGameTestStructures, prepareGameTestEnvironment
+}
+
+tasks.matching { it.name == 'prepareGameTestServerRun' }.configureEach {
+    dependsOn prepareGameTestStructures, prepareGameTestEnvironment
 }
 
 tasks.withType(JavaCompile).configureEach {
