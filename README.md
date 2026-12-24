@@ -1,60 +1,126 @@
-# VoxelCarve
+# VoxelCarve — 地形微体素破坏库
 
-A lightweight, pure-Java 16×16×16 sub-voxel terrain destruction library for Minecraft (`1.20.1` Forge).
+![Minecraft](https://img.shields.io/badge/Minecraft-1.20.1-green)
+![Forge](https://img.shields.io/badge/Forge-47.3.20-blue)
+![Java](https://img.shields.io/badge/Java-17-orange)
+![License](https://img.shields.io/badge/License-LGPL%203.0-blue)
 
-## Features
+[English](README.en.md) | [NeoForge 1.21.1 版](https://github.com/Sweetzonzi/VoxelCarve/tree/1.21.1-neoforge)
 
-- **16³ Sub-Voxel Carving**: Sphere, single-block sphere, per-block variable-radius sphere shell, cylinder tunnel, and tapered cone carving with seamless cross-block 3D fractal roughness.
-- **Zero-GC Ray Slice Traversal**: `VoxelMath.walkSolidSlices` walks 16³ micro-voxel cross-sections strictly near-to-far without allocating voxel lists, supporting multi-material seam counts and caliber-aware fill ratios.
-- **Multi-Threaded Engine Ready**: Engine-agnostic lock-free collector (`VoxelCarveCollector`), pure thread-safe math facade (`VoxelMath`), optional per-worker read-your-own-writes overlay (`ThreadVoxelOverlay`), and dirty-section callbacks (`VoxelDamageListener`).
-- **Compact Deterministic Sync**: Real-time carving and progressive recovery sync via lightweight deterministic operation primitives (`SectionVoxelOpsPayload`, 2–4 bytes/block), with RLE snapshots (`SectionVoxelDamagePayload`) on chunk load.
-- **Physics, Raycast & Lighting Integration**:
-  - `2×2×2` half-voxel downsampled entity collision (256 pre-baked `VoxelShape` LUT), anti-suffocation, anti-view-blocking, and sky/block light propagation.
-  - Unified raycast passthrough for vanilla (`BlockGetter.clip`, arrows) and third-party raycast mods (e.g. TaCZ, SuperbWarfare).
-  - 6-neighbor bit-parallel floating island & dangling needle pruning.
-- **Destruction Styles & Progressive Recovery**:
-  - Persistent static charcoal/soot tinting (`scorch`) with 2-tier outer hole-rim halo.
-  - Zero-rebake 60fps additive blackbody cooling glow (`heat`) + cooling smoke wisps.
-  - World-clock quantized 6-neighbor inward progressive recovery (default: 30s idle delay, 1 layer/sec growth with entity-blocking safety deferral).
+---
 
-## Maven Coordinates
+## 简介
 
-```gradle
+**VoxelCarve** 是一个面向 Minecraft 的轻量级、**纯 Java、零第三方运行期依赖**的 `16×16×16` 地形微体素破坏基础库，专为枪械、火炮、载具、爆炸与激光类模组设计。
+
+它把方块级粗糙破坏细化到单个方块的 `4096`（`16³`）个微体素，兼顾高精度弹孔视觉、穿孔射线判定、`2×2×2` 半格实体碰撞与光照透射、异步物理/弹道线程无锁接入以及低带宽确定性同步。
+
+## 核心特性
+
+- **多种 `16³` 微体素雕刻原语**：支持球形、单方块球形、逐方块变半径球壳（适用于带掩体衰减的爆炸）、等径圆柱通道与变径圆台穿透，带跨方块无缝 3D 分形边缘毛刺。
+- **零 GC 射线截面采样**：`VoxelMath.walkSolidSlices` 按严格由近到远顺序遍历路径上的 `16³` 截面切片（无体素列表分配），支持大口径多体素足迹、跨材质接缝计数与实心占比积分，用于精准计算穿深消耗。
+- **多线程引擎友好**：提供与具体物理引擎解耦的无锁收集器 `VoxelCarveCollector`（支持粗粒度原语与预计算掩码双路径）、纯静态线程安全数学核 `VoxelMath`、可选工作线程读己所写叠加层 `ThreadVoxelOverlay` 以及脏 Section 监听回调 `VoxelDamageListener`。
+- **高压缩确定性同步**：实时雕刻与渐进恢复通过紧凑确定性操作原语同步（`SectionVoxelOpsPayload`，低至 `2–4 B/块`）；区块首次加载走游程编码位图快照（`SectionVoxelDamagePayload`）。
+- **碰撞、射线、光照与悬空清理**：
+  - `2×2×2` 半格降采样碰撞（256 项预烘焙 `VoxelShape` 查表）、防钻洞窒息、防第一人称全屏黑屏遮挡、天光/方块光透射重算；
+  - 统一拦截原版射线（`BlockGetter.clip`、慢速箭矢）与第三方射线模组（如 TaCZ、SuperbWarfare）；
+  - 6-邻域位并行悬空孤岛与单格毛刺自动剪枝。
+- **破坏视觉风格与世界时钟渐进恢复**：
+  - 静态焦黑烟熏着色（`scorch`）+ 外表面两级孔口烟熏外晕；
+  - 区块零重烘的 60fps 黑体辐射红热余温叠画（`heat`，带视锥剔除、零热路径临时 GC、冷却余烟）；
+  - 按世界时钟统一节拍的 6-邻域向心渐进恢复（默认受击静置 30 秒后每秒向心生长 1 层，带实体占位防卡死顺延保护）。
+
+## 接入方式（Maven）
+
+```groovy
 repositories {
     maven { url = 'https://maven.sighs.cc/repository/maven-releases/' }
 }
 
 dependencies {
-    implementation 'io.github.sweetzonzi:voxel_carve-1.20.1-forge:1.0.0'
-    // Optional: bundle via Forge Jar-in-Jar (keeps independent JAR boundary for LGPL-3.0 compliance)
+    modImplementation 'io.github.sweetzonzi:voxel_carve-1.20.1-forge:1.0.0'
+    // 可选：通过 Forge Jar-in-Jar 随模组打包（保持独立子 JAR 边界即可满足 LGPL-3.0 要求）
     jarJar 'io.github.sweetzonzi:voxel_carve-1.20.1-forge:1.0.0'
 }
 ```
 
-## Performance Benchmarks
+## 快速上手
 
-Measured on Java 21 (`.\gradlew.bat --offline benchmark`, warmed up, `ThreadMXBean` exact allocation & Anvil GZip NBT):
+### 1. 主线程雕刻与破坏风格
 
-| Metric | Measured Result |
+```java
+// 冷动能弹丸穿透（小口径，无烧灼）
+VoxelCarveProfile bullet = VoxelCarveProfile.rough(0.30f, seed);
+TerrainVoxelDamage.carveTunnel(serverLevel, entryPos, exitPos, 0.06f, bullet);
+
+// 高速穿甲弹 / 热能光束（变径圆台 + 焦黑 + 红热余温）
+VoxelCarveProfile apfsds = VoxelCarveProfile.rough(0.35f, seed)
+    .withScorch(0.40f)
+    .withHeat(0.85f);
+TerrainVoxelDamage.carveCone(serverLevel, entryPos, exitPos, 0.12f, 0.22f, apfsds);
+
+// 爆炸冲击坑（带掩体衰减的逐方块半径 + 重度焦黑与红热）
+TerrainVoxelDamage.carveSpherePerBlock(serverLevel, blastCenter, perBlockRadii, VoxelCarveProfile.blast(0.65f, seed));
+```
+
+### 2. 射线穿深切片遍历
+
+```java
+TerrainVoxelDamage.walkSolidSlices(level, rayStart, rayEnd, caliberRadius, slice -> {
+    double effectiveMeters = slice.thickness() * slice.solidFillRatio();
+    // 可通过 slice.entryCount() / slice.blockState(i) / slice.solidVoxelCount(i) 区分接缝处多种材质
+    remainingPenetration -= effectiveMeters * armorFactorOf(slice.blockState(0));
+    return remainingPenetration > 0.0; // 返回 false 立即中止遍历
+});
+```
+
+### 3. 异步物理 / 弹道线程接入
+
+```java
+// 在工作线程无锁提交（主线程 tick 开始与结束时自动排空，也可在同步窗口主动调用 drainPending）
+VoxelCarveCollector.enqueueCone(serverLevel, start, end, r0, r1, profile);
+
+// 若工作线程已自行计算 deltaMask，可直接投递零重算增量：
+VoxelCarveCollector.enqueueBlockDelta(serverLevel, pos, state, deltaMask, scorchLevel, opMeta);
+```
+
+## 服务端与客户端配置
+
+| 配置文件 | 配置项 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `voxel_carve-server.toml` | `enabled` | `true` | 微体素破坏总开关 |
+| `voxel_carve-server.toml` | `collapseRemainingRatio` | `0.12` | 剩余实心比例 ≤ 此值时整块崩塌 |
+| `voxel_carve-server.toml` | `dropItemsOnCollapse` | `false` | 整块崩塌时是否掉落物品 |
+| `voxel_carve-server.toml` | `recoveryDelayTicks` | `600`（30 秒） | 末次受击后开始恢复的静置延迟（`0` = 永久保留） |
+| `voxel_carve-server.toml` | `recoveryStepTicks` | `20`（1 秒/层） | 向心逐层生长节拍间隔（`0` = 到期一次性瞬间复原） |
+| `voxel_carve-server.toml` | `maxDamagedBlocksPerChunk` | `512` | 单区块受损方块存储上限 |
+| `voxel_carve-server.toml` | `halfVoxelCollisionThreshold` | `0.20` | `2×2×2` 半格象限清空比例阈值（`0` = 禁用半格碰撞） |
+| `voxel_carve-client.toml` | `clientRebuildIntervalTicks` | `2` | 客户端区块重烘合并节流间隔（tick） |
+
+## 性能基准
+
+在 Java 21 环境下通过 `.\gradlew.bat --offline benchmark` 预热后实测（`ThreadMXBean` 精确分配统计 + Anvil GZip 压缩）：
+
+| 指标 | 实测结果 |
 | :--- | :--- |
-| **Ray slice walk (16m intact wall, O(1) fast-path)** | `0.31 us/op` (zero internal allocation) |
-| **Ray slice walk (4m damaged wall, K=13, 64 slices)** | `7.05 us/op` |
-| **Single-block carve (`computeConeDelta`, rifle / APFSDS)** | `20.9 us` / `50.3 us` (`528 B` result mask) |
-| **Single-block blast carve (`computeSphereDelta`, r=0.95m, rough=0.65)** | `93.9 us` (`528 B` result mask; 40-block HE shell ≈ `3.8 ms`) |
-| **Floating pruner / inward recovery (1 step)** | `2.94 us/block` / `0.68 us/block` (40-block wave ≈ `0.027 ms/s`) |
-| **`2×2×2` half-voxel collision & `16³` hole raycast** | `88 ns` (`0 B/op`) / `91 ns` (`0 B/op`) |
-| **Client mesh build (outer cut cold / 2-tier soot)** | `2.40 us` (8 quads, `0 B` temp GC) / `5.56 us` (24 quads, `0 B` temp GC) |
-| **Client interior walls (direct BLOCK format, rifle / blast)** | `1.73 us` (4 quads, `0 B` temp GC) / `57.9 us` (508 quads, `0 B` temp GC) |
-| **Client heat overlay (`extractHeatQuads` 561 quads / blackbody color)** | `56.0 us` (1 flat `float[]`, `0` quad objects) / `16.7 ns` (`0 B/op`, frustum-culled) |
-| **Heap footprint (1 block / 512-block chunk cap)** | `~640 B` / `~416 KB` (drops to `0 B` after default 30s + ~8s recovery) |
-| **Chunk disk NBT (Anvil GZip, 50 / 512 blocks)** | `1.34 KB` (`27.4 B/blk`) / `9.42 KB` (`18.8 B/blk`) |
-| **Network sync (1x 125mm APFSDS 3 blocks)** | `77 B` (**19.9×** smaller than raw `512 B/blk`) |
-| **Network sync (1x 120mm HE 40-block shell)** | `199 B` (**102.9×** smaller than raw `20.5 KB`) |
-| **Network sync (40-block world-clock recovery wave)** | `87 B/step` (**235.4×** smaller; full 8s heal ≈ `696 B` total) |
+| **射线切片遍历（16m 无损墙，O(1) 跳跃）** | `0.33 us/op`（零内部堆分配） |
+| **射线切片遍历（4m 受损墙，K=13，64 切片）** | `3.16 us/op` |
+| **单块雕刻（`computeConeDelta`，步枪 / APFSDS）** | `20.8 us` / `50.7 us`（仅 `528 B` 结果位图） |
+| **单块爆炸雕刻（`computeSphereDelta`，r=0.95m，毛刺 0.65）** | `96.1 us`（`528 B` 结果位图；40 块 HE 弹壳 ≈ `3.8 ms`） |
+| **悬空剪枝 / 向心渐进恢复（单步）** | `2.21 us/块` / `0.75 us/块`（40 块同步波 ≈ `0.03 ms/秒`） |
+| **`2×2×2` 半格碰撞 / `16³` 孔洞射线求交** | `95 ns`（`0 B/op`） / `97 ns`（`0 B/op`） |
+| **客户端外表面裁剪（无烟熏 8 面 / 两级烟熏 24 面）** | `2.40 us` / `5.56 us`（**0 B 临时 GC**） |
+| **客户端内壁直写（步枪 4 面 / 爆炸 508 面）** | `1.73 us` / `57.9 us`（**0 B 临时 GC**） |
+| **客户端红热面片提取（561 面） / 黑体色温采样** | `56.0 us`（单紧凑 `float[]`，0 面片对象） / `16.7 ns`（`0 B/op`，带视锥剔除） |
+| **堆内存占用（单块 / 512 块单区块上限）** | `~640 B` / `~416 KB`（默认 30s + ~8s 恢复后降至 `0 B`） |
+| **区块 NBT 磁盘体积（Anvil GZip，50 / 512 块）** | `1.34 KB`（`27.4 B/块`） / `9.42 KB`（`18.8 B/块`） |
+| **网络同步（1 发 125mm APFSDS 贯穿 3 块）** | `77 B`（相比原始 `512 B/块` 节省 **19.9×**） |
+| **网络同步（1 发 120mm HE 炸 40 块）** | `199 B`（相比原始 `20.5 KB` 节省 **102.9×**） |
+| **网络同步（40 块世界时钟向心恢复波）** | `87 B/步`（节省 **235.4×**；8 秒完全复原总计约 `696 B`） |
 
-## License
+## 开源协议
 
-`VoxelCarve` is licensed under **GNU LGPL 3.0** (see [LICENSE](LICENSE)).
+本项目基于 **GNU LGPL 3.0** 协议开源（详见 [LICENSE](LICENSE)）。
 
-- Clean-room pure-Java implementation inspired by community sub-voxel terrain destruction concepts.
-- Mods under MIT, Apache-2.0, BSD, or other licenses may depend on or bundle `VoxelCarve` via standard NeoForge/Forge **Jar-in-Jar (JiJ)** without changing their own license, provided the bundled `voxel_carve` JAR remains an independent, replaceable sub-JAR (do not shadow/merge its classes into your mod JAR) and attribution with source link is included.
+- 本项目为纯 Java 洁净实现，功能灵感参考了社区微体素地形破坏方案。
+- MIT、Apache-2.0、BSD 等协议的模组可以通过标准 NeoForge/Forge **Jar-in-Jar (JiJ)** 依赖或随包分发 `VoxelCarve` 而**无需更改自身开源协议**，只需保证随包的 `voxel_carve` JAR 保持为独立可替换子 JAR（不要 shadow/shade 合并其类文件到你的主 JAR 中），并在致谢/说明中保留署名与仓库链接。
