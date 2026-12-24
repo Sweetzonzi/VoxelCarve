@@ -44,6 +44,15 @@ public final class VoxelCarveServerConfig {
      */
     public static final ForgeConfigSpec.DoubleValue HALF_COLLISION_THRESHOLD;
 
+    /**
+     * 是否启用数据驱动方块白名单模式（默认 {@code false}）。
+     * <ul>
+     *     <li>{@code false}（黑名单模式）：除 {@code #voxel_carve:uncarvable} 与原版不可破坏方块外均可雕刻；</li>
+     *     <li>{@code true}（白名单模式）：仅 {@code #voxel_carve:carvable} 中且不在黑名单内的方块允许雕刻。</li>
+     * </ul>
+     */
+    public static final ForgeConfigSpec.BooleanValue USE_BLOCK_WHITELIST;
+
     static {
         ForgeConfigSpec.Builder builder = new ForgeConfigSpec.Builder();
         builder.comment("Terrain 16x16x16 sub-voxel destruction world rules (saved per world and synced to clients)")
@@ -76,6 +85,10 @@ public final class VoxelCarveServerConfig {
         HALF_COLLISION_THRESHOLD = builder
             .comment("2x2x2 half-voxel collision clearing threshold: an octant becomes passable when remaining solid falls to or below this ratio (0 = disabled, default: 0.20)")
             .defineInRange("halfVoxelCollisionThreshold", 0.20, 0.0, 0.9);
+
+        USE_BLOCK_WHITELIST = builder
+            .comment("When false (default), all carvable solid blocks except #voxel_carve:uncarvable may be carved. When true, only blocks in #voxel_carve:carvable (and not in #voxel_carve:uncarvable) may be carved.")
+            .define("useBlockWhitelist", false);
 
         builder.pop();
         SPEC = builder.build();

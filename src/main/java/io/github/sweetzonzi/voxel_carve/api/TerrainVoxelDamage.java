@@ -78,6 +78,31 @@ public final class TerrainVoxelDamage {
         return io.github.sweetzonzi.voxel_carve.core.VoxelDamageSettings.collapseRemainingRatio();
     }
 
+    /**
+     * 判断指定位置与状态的方块当前是否允许进行微体素雕刻（综合空气、方块实体、世界边界、硬度与数据驱动黑白名单标签）。
+     * <p>
+     * <b>线程安全：</b>仅限服务端主线程调用。
+     *
+     * @param level 目标服务端世界
+     * @param pos   方块坐标
+     * @param state 方块状态
+     * @return 允许雕刻返回 {@code true}
+     */
+    public static boolean isBlockCarvable(@NotNull ServerLevel level, @NotNull BlockPos pos, @NotNull BlockState state) {
+        return LevelVoxelDamageManager.isBlockCarvable(level, pos, state);
+    }
+
+    /**
+     * 判断指定位置的方块当前是否允许进行微体素雕刻（仅限服务端主线程调用）。
+     *
+     * @param level 目标服务端世界
+     * @param pos   方块坐标
+     * @return 允许雕刻返回 {@code true}
+     */
+    public static boolean isBlockCarvable(@NotNull ServerLevel level, @NotNull BlockPos pos) {
+        return LevelVoxelDamageManager.isBlockCarvable(level, pos, level.getBlockState(pos));
+    }
+
     // ==================== 只读查询（主线程） ====================
 
     /**
