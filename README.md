@@ -77,9 +77,9 @@ repositories {
 }
 
 dependencies {
-    modImplementation 'io.github.sweetzonzi:voxel_carve-1.20.1-forge:1.1.0'
+    modImplementation 'io.github.sweetzonzi:voxel_carve-1.20.1-forge:1.1.1'
     // 可选：通过 Forge Jar-in-Jar 随模组打包（保持独立子 JAR 边界即可满足 LGPL-3.0 要求）
-    jarJar 'io.github.sweetzonzi:voxel_carve-1.20.1-forge:1.1.0'
+    jarJar 'io.github.sweetzonzi:voxel_carve-1.20.1-forge:1.1.1'
 }
 ```
 
