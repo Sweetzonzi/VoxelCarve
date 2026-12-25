@@ -194,4 +194,13 @@ public final class VoxelDamageSettings {
      * @return 基准冷却时间常数（秒）
      */
     public static float heatCoolingTimeConstantSeconds() { return current().heatCoolingTimeConstantSeconds(); }
+
+    /**
+     * 返回是否启用屏幕空间深度反投影延迟红热着色器。
+     *
+     * @return 启用延迟红热着色器时返回 {@code true}
+     */
+    public static boolean useDeferredHeatShader() {
+        return !VoxelCarveClientConfig.SPEC.isLoaded() || VoxelCarveClientConfig.DEFERRED_HEAT_SHADER.get();
+    }
 }

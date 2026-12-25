@@ -26,6 +26,14 @@ public final class VoxelCarveClientConfig {
      */
     public static final ModConfigSpec.DoubleValue HEAT_COOLING_TIME_CONSTANT;
 
+    /**
+     * 是否启用屏幕空间深度反投影延迟红热着色器（默认 {@code true}）。
+     * <p>
+     * 启用时红热以稀疏 GPU 热力表 + 全屏深度反投影渲染，支持最高 {@code 16384} 个并发红热方块与零 CPU 抽面；
+     * 设为 {@code false} 时回退至传统 CPU 贴片渲染器 {@code VoxelHeatOverlayRenderer}。
+     */
+    public static final ModConfigSpec.BooleanValue DEFERRED_HEAT_SHADER;
+
     static {
         ModConfigSpec.Builder builder = new ModConfigSpec.Builder();
         builder.comment("Client rendering settings for VoxelCarve")
@@ -38,6 +46,10 @@ public final class VoxelCarveClientConfig {
         HEAT_COOLING_TIME_CONSTANT = builder
             .comment("Reference heat-transfer cooling time constant tau0 in seconds for red-hot carved surfaces (default: 4.0; 0.0 disables heat glow)")
             .defineInRange("heatCoolingTimeConstantSeconds", 4.0, 0.0, 60.0);
+
+        DEFERRED_HEAT_SHADER = builder
+            .comment("Use screen-space depth-unprojection deferred heat shader (default: true; supports up to 16384 active hot blocks with zero CPU quad extraction)")
+            .define("deferredHeatShader", true);
 
         builder.pop();
         SPEC = builder.build();

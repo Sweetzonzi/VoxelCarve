@@ -298,6 +298,7 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
             if (entry.trimmedMask().length == 0) {
                 clearSurfaceScorch(secLong, localIdx, mutablePos);
                 VoxelHeatOverlayRenderer.INSTANCE.removeBlock(mutablePos);
+                VoxelDeferredHeatRenderer.INSTANCE.removeBlock(mutablePos);
                 ConcurrentHashMap<Integer, ClientBlockDamage> secMap = sections.get(secLong);
                 ClientBlockDamage removed = secMap != null ? secMap.remove(localIdx) : null;
                 if (removed != null) {
@@ -368,6 +369,7 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
                     );
                     clearSurfaceScorch(secLong, localIdx, mutablePos);
                     VoxelHeatOverlayRenderer.INSTANCE.removeBlock(mutablePos);
+                    VoxelDeferredHeatRenderer.INSTANCE.removeBlock(mutablePos);
                     ClientBlockDamage removed = secMap != null ? secMap.remove(localIdx) : null;
                     if (removed != null) {
                         adjustAffectedSections(mutablePos, -1);
@@ -389,6 +391,7 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
                 float baseTau = VoxelDamageSettings.heatCoolingTimeConstantSeconds();
                 int n = Math.min(sm.localIndices().length, sm.faceMasks().length);
                 float featureRadius = 1.4f;
+                float radialExtent = 1.4f;
                 if (heat > 0.03f && baseTau > 0.001f && n > 0) {
                     double maxD2 = 0.0;
                     for (int i = 0; i < n; i++) {
@@ -400,7 +403,9 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
                         if (d2 > maxD2) maxD2 = d2;
                     }
                     if (maxD2 > 0.0) {
-                        featureRadius = (float) Math.max(0.8, Math.min(6.0, Math.sqrt(maxD2)));
+                        double maxDist = Math.sqrt(maxD2);
+                        featureRadius = (float) Math.max(0.8, Math.min(6.0, maxDist));
+                        radialExtent = (float) Math.max(0.8, Math.min(31.5, maxDist));
                     }
                 }
                 float scaleFactor = VoxelCarveMath.scaleThermalFactor(featureRadius);
@@ -424,13 +429,17 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
                         }
                     }
                     if (heat > 0.03f && baseTau > 0.001f) {
-                        ClientBlockDamage selfDmg = get(mutablePos);
                         float blockTau = baseTau * VoxelCarveMath.materialThermalFactor(state) * scaleFactor;
-                        float[] quadData = VoxelDamageMeshBuilder.extractSurfaceMarkHeatQuads(
-                            solidEntry.mask, selfDmg != null ? selfDmg.holes : null, faceMask, bx, by, bz, origin, heat, blockTau
-                        );
-                        if (quadData.length >= VoxelHeatOverlayRenderer.FLOATS_PER_QUAD) {
-                            VoxelHeatOverlayRenderer.INSTANCE.addSurfacePatch(bx, by, bz, faceMask, quadData, heat);
+                        if (VoxelDeferredHeatRenderer.INSTANCE.isEnabled()) {
+                            VoxelDeferredHeatRenderer.INSTANCE.addSurfaceHeat(bx, by, bz, faceMask, origin, heat, blockTau, radialExtent);
+                        } else {
+                            ClientBlockDamage selfDmg = get(mutablePos);
+                            float[] quadData = VoxelDamageMeshBuilder.extractSurfaceMarkHeatQuads(
+                                solidEntry.mask, selfDmg != null ? selfDmg.holes : null, faceMask, bx, by, bz, origin, heat, blockTau
+                            );
+                            if (quadData.length >= VoxelHeatOverlayRenderer.FLOATS_PER_QUAD) {
+                                VoxelHeatOverlayRenderer.INSTANCE.addSurfacePatch(bx, by, bz, faceMask, quadData, heat);
+                            }
                         }
                     }
                 }
@@ -443,6 +452,7 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
                 int[] heatLocalIndices = emitHeat ? new int[n] : null;
                 long[][] heatDeltas = emitHeat ? new long[n][] : null;
                 float[] heatRadii = emitHeat ? new float[n] : null;
+                float[] heatRadialExtents = emitHeat ? new float[n] : null;
                 int heatCount = 0;
                 int batchCarved = 0, bestCarved = 0;
                 BlockState bestState = null;
@@ -470,6 +480,7 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
                         heatLocalIndices[heatCount] = localIdx;
                         heatDeltas[heatCount] = delta;
                         heatRadii[heatCount] = replay.featureRadius(i);
+                        heatRadialExtents[heatCount] = replay.heatRadialExtent(i);
                         heatCount++;
                     }
 
@@ -490,7 +501,7 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
                 if (heatCount > 0) {
                     emitHeatPatches(
                         level, secLong, baseX, baseY, baseZ,
-                        heatLocalIndices, heatDeltas, heatRadii, heatCount, heat, baseTau, replay.origin(), mutablePos
+                        heatLocalIndices, heatDeltas, heatRadii, heatRadialExtents, heatCount, heat, baseTau, replay.origin(), mutablePos
                     );
                 }
                 if (bestState != null && batchCarved > 0) {
@@ -516,6 +527,7 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
                         secMap.remove(localIdx);
                         adjustAffectedSections(mutablePos, -1);
                         VoxelHeatOverlayRenderer.INSTANCE.removeBlock(mutablePos);
+                        VoxelDeferredHeatRenderer.INSTANCE.removeBlock(mutablePos);
                         markSectionDirtyForRebuild(secLong, mutablePos);
                         if (existing.effectiveHalfMask >= 0) {
                             level.getLightEngine().checkBlock(mutablePos.immutable());
@@ -536,6 +548,7 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
                         secMap.remove(localIdx);
                         adjustAffectedSections(mutablePos, -1);
                         VoxelHeatOverlayRenderer.INSTANCE.removeBlock(mutablePos);
+                        VoxelDeferredHeatRenderer.INSTANCE.removeBlock(mutablePos);
                         markSectionDirtyForRebuild(secLong, mutablePos);
                         if (existing.effectiveHalfMask >= 0) {
                             level.getLightEngine().checkBlock(mutablePos.immutable());
@@ -619,11 +632,12 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
 
     private void emitHeatPatches(
         Level level, long secLong, int baseX, int baseY, int baseZ,
-        int[] localIndices, long[][] deltas, float[] featureRadii, int count, float heat, float baseTau,
+        int[] localIndices, long[][] deltas, float[] featureRadii, float[] radialExtents, int count, float heat, float baseTau,
         @Nullable Vec3 origin, BlockPos.MutableBlockPos mutablePos
     ) {
         ConcurrentHashMap<Integer, ClientBlockDamage> secMap = sections.get(secLong);
         if (secMap == null) return;
+        boolean useDeferred = VoxelDeferredHeatRenderer.INSTANCE.isEnabled();
         BlockPos.MutableBlockPos neighborCursor = new BlockPos.MutableBlockPos();
         for (int i = 0; i < count; i++) {
             int localIdx = localIndices[i];
@@ -648,7 +662,7 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
                 neighborCursor.set(nx, ny, nz);
                 BlockState nState = level.getBlockState(neighborCursor);
                 ClientBlockDamage nDmg = get(neighborCursor);
-                if (!nState.isSolidRender(level, neighborCursor) || nDmg != null) {
+                if (!useDeferred && (!nState.isSolidRender(level, neighborCursor) || nDmg != null)) {
                     exposedMask |= (1 << dir.get3DDataValue());
                 }
                 // 穿孔投影红热：当前块 delta 触及紧贴邻块边界时，将洞口直接投影到邻块实心朝向面
@@ -656,22 +670,35 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
                     VoxelSolidMaskCache.Entry nSolid = VoxelSolidMaskCache.get(nState);
                     if (nSolid.solidCount > 0) {
                         float nbTau = baseTau * VoxelCarveMath.materialThermalFactor(nState) * scaleFactor;
-                        float[] projQuads = VoxelDamageMeshBuilder.extractProjectedFaceHeatQuads(
-                            nSolid.mask, nDmg != null ? nDmg.holes : null, deltas[i], dir, nx, ny, nz, origin, heat, nbTau
-                        );
-                        if (projQuads.length >= VoxelHeatOverlayRenderer.FLOATS_PER_QUAD) {
-                            VoxelHeatOverlayRenderer.INSTANCE.addProjectedPatch(
-                                nx, ny, nz, 1 << dir.getOpposite().get3DDataValue(), projQuads, heat
+                        if (useDeferred) {
+                            VoxelDeferredHeatRenderer.INSTANCE.addProjectedHeat(
+                                nx, ny, nz, nSolid.mask, nDmg != null ? nDmg.holes : null,
+                                deltas[i], dir, origin, heat, nbTau, radialExtents[i]
                             );
+                        } else {
+                            float[] projQuads = VoxelDamageMeshBuilder.extractProjectedFaceHeatQuads(
+                                nSolid.mask, nDmg != null ? nDmg.holes : null, deltas[i], dir, nx, ny, nz, origin, heat, nbTau
+                            );
+                            if (projQuads.length >= VoxelHeatOverlayRenderer.FLOATS_PER_QUAD) {
+                                VoxelHeatOverlayRenderer.INSTANCE.addProjectedPatch(
+                                    nx, ny, nz, 1 << dir.getOpposite().get3DDataValue(), projQuads, heat
+                                );
+                            }
                         }
                     }
                 }
             }
-            float[] quadData = VoxelDamageMeshBuilder.extractHeatQuads(
-                solidEntry.mask, dmg.holes, deltas[i], exposedMask, bx, by, bz, origin, heat, blockTau
-            );
-            if (quadData.length >= VoxelHeatOverlayRenderer.FLOATS_PER_QUAD) {
-                VoxelHeatOverlayRenderer.INSTANCE.addPatch(bx, by, bz, quadData, heat);
+            if (useDeferred) {
+                VoxelDeferredHeatRenderer.INSTANCE.addCarveHeat(
+                    bx, by, bz, solidEntry.mask, dmg.holes, deltas[i], origin, heat, blockTau, radialExtents[i]
+                );
+            } else {
+                float[] quadData = VoxelDamageMeshBuilder.extractHeatQuads(
+                    solidEntry.mask, dmg.holes, deltas[i], exposedMask, bx, by, bz, origin, heat, blockTau
+                );
+                if (quadData.length >= VoxelHeatOverlayRenderer.FLOATS_PER_QUAD) {
+                    VoxelHeatOverlayRenderer.INSTANCE.addPatch(bx, by, bz, quadData, heat);
+                }
             }
         }
     }
@@ -776,6 +803,7 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
             merged[w] |= delta[w];
         }
         VoxelHeatOverlayRenderer.INSTANCE.pruneBlockQuads(pos.getX(), pos.getY(), pos.getZ(), merged);
+        VoxelDeferredHeatRenderer.INSTANCE.pruneBlock(pos.getX(), pos.getY(), pos.getZ(), merged);
         int mergedScorch = Math.max(existing != null ? existing.scorchLevel : 0, Math.max(0, Math.min(15, scorchLevel)));
         int effectiveHalf = VoxelHalfCollision.computeEffectiveHalfMask(solidEntry, merged, halfThreshold);
         ConcurrentHashMap<Integer, ClientBlockDamage> secMap =
@@ -810,6 +838,7 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
         tickCounter++;
         debrisParticlesThisTick = 0;
         VoxelHeatOverlayRenderer.INSTANCE.tickCoolingSmoke();
+        VoxelDeferredHeatRenderer.INSTANCE.tickCoolingSmoke();
         tickSurfaceScorchFade();
         if (pendingDirtySections.isEmpty()) return;
         int interval = Math.max(1, VoxelDamageSettings.clientRebuildIntervalTicks());
@@ -884,6 +913,7 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
         soundsInWindow = 0;
         soundWindowTick = -100;
         VoxelHeatOverlayRenderer.INSTANCE.clear();
+        VoxelDeferredHeatRenderer.INSTANCE.clear();
         VoxelDamageMeshBuilder.clearCache();
     }
 
