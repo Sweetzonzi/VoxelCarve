@@ -17,6 +17,7 @@ public final class VoxelCarveReplay {
     private final Vec3 end;
     private final @Nullable Vec3 effectCenter;
     private final float fieldFeatureRadius;
+    private final float fieldRadialExtent;
 
     /**
      * Cache per-operation parameters outside the block loop.
@@ -30,15 +31,18 @@ public final class VoxelCarveReplay {
             end = new Vec3(cone.endX(), cone.endY(), cone.endZ());
             effectCenter = start.lerp(end, 0.5);
             fieldFeatureRadius = Math.max(cone.startRadius(), cone.endRadius());
+            fieldRadialExtent = (float) Math.min(31.5, 0.5 * start.distanceTo(end) + fieldFeatureRadius);
         } else if (op instanceof Op.PerBlockSphere sphere) {
             start = end = new Vec3(sphere.originX(), sphere.originY(), sphere.originZ());
             effectCenter = start;
             fieldFeatureRadius = 1.0f;
+            fieldRadialExtent = 1.0f;
         } else {
             start = end = Vec3.ZERO;
             Op.FieldCarve fc = (Op.FieldCarve) op;
             effectCenter = fc.field().origin();
             float maxR = 1.6f;
+            float maxExt = 1.6f;
             if (effectCenter != null) {
                 double maxDistSq = 0.0;
                 for (BlockPos p : fc.field().targets()) {
@@ -46,10 +50,13 @@ public final class VoxelCarveReplay {
                     if (d2 > maxDistSq) maxDistSq = d2;
                 }
                 if (maxDistSq > 0.0) {
-                    maxR = (float) Math.max(0.6, Math.min(6.0, Math.sqrt(maxDistSq)));
+                    double dist = Math.sqrt(maxDistSq);
+                    maxR = (float) Math.max(0.6, Math.min(6.0, dist));
+                    maxExt = (float) Math.max(0.6, Math.min(31.5, dist));
                 }
             }
             fieldFeatureRadius = maxR;
+            fieldRadialExtent = maxExt;
         }
     }
 
@@ -64,6 +71,20 @@ public final class VoxelCarveReplay {
             return VoxelBitMath.dequantizeRadius(sphere.quantizedRadii()[index]);
         }
         return fieldFeatureRadius;
+    }
+
+    /**
+     * 读取本次雕刻原语对第 {@code index} 个目标块的红热径向平台半径（米，上限 31.5m；圆台/激光包含半段长度），
+     * 避免大型弹坑壁或长条激光槽两端因距爆心较远被过度径向衰减。
+     *
+     * @param index 目标块在原语数组中的下标
+     * @return 红热径向平台半径（米）
+     */
+    public float heatRadialExtent(int index) {
+        if (op instanceof Op.PerBlockSphere sphere && index >= 0 && index < sphere.quantizedRadii().length) {
+            return Math.min(31.5f, VoxelBitMath.dequantizeRadius(sphere.quantizedRadii()[index]));
+        }
+        return fieldRadialExtent;
     }
 
     /**

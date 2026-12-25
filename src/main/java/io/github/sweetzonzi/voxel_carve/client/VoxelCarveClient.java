@@ -5,10 +5,12 @@ import net.minecraft.client.resources.model.BakedModel;
 import net.minecraft.client.resources.model.ModelResourceLocation;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.ResourceLocation;
+import net.minecraft.server.packs.resources.ResourceManagerReloadListener;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.RenderShape;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraftforge.client.event.ModelEvent;
+import net.minecraftforge.client.event.RegisterClientReloadListenersEvent;
 import net.minecraftforge.common.MinecraftForge;
 import net.minecraftforge.eventbus.api.IEventBus;
 import org.jetbrains.annotations.NotNull;
@@ -35,8 +37,16 @@ public final class VoxelCarveClient {
     public static void init(@NotNull IEventBus modEventBus) {
         ClientVoxelDamage.init();
         modEventBus.addListener(VoxelCarveClient::onModifyBakingResult);
+        modEventBus.addListener(VoxelCarveClient::onRegisterReloadListeners);
         MinecraftForge.EVENT_BUS.register(ClientVoxelDamage.INSTANCE);
         MinecraftForge.EVENT_BUS.register(VoxelHeatOverlayRenderer.INSTANCE);
+        MinecraftForge.EVENT_BUS.register(VoxelDeferredHeatRenderer.INSTANCE);
+    }
+
+    private static void onRegisterReloadListeners(RegisterClientReloadListenersEvent event) {
+        event.registerReloadListener((ResourceManagerReloadListener) rm ->
+            VoxelDeferredHeatRenderer.INSTANCE.reloadShaders()
+        );
     }
 
     /**

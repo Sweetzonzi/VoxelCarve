@@ -25,6 +25,13 @@ public final class VoxelCarveClientConfig {
      */
     public static final ForgeConfigSpec.DoubleValue HEAT_COOLING_TIME_CONSTANT;
 
+    /**
+     * 是否启用屏幕空间深度反投影延迟红热着色器（默认 {@code true}）。
+     * 启用后可零 CPU 抽面支持最多 16,384 个并发红热方块（含 4,096 个 16³ 微体素位图槽），
+     * 并兼容 Embeddium / Rubidium 与 Oculus 光影包；关闭后回退至传统四边形叠加渲染器（上限 384 块）。
+     */
+    public static final ForgeConfigSpec.BooleanValue DEFERRED_HEAT_SHADER;
+
     static {
         ForgeConfigSpec.Builder builder = new ForgeConfigSpec.Builder();
         builder.comment("Client rendering settings for VoxelCarve")
@@ -37,6 +44,10 @@ public final class VoxelCarveClientConfig {
         HEAT_COOLING_TIME_CONSTANT = builder
             .comment("Base cooling time constant tau_0 in seconds for red-hot voxel glow (0.0 disables heat glow; default: 4.0). Scaled locally by material thermal inertia, crater scale, and cavity depth.")
             .defineInRange("heatCoolingTimeConstantSeconds", 4.0, 0.0, 60.0);
+
+        DEFERRED_HEAT_SHADER = builder
+            .comment("Use screen-space deferred depth-unprojection shader for red-hot voxel glow (supports up to 16,384 hot blocks with zero CPU quad meshing; disable to fall back to the legacy 384-patch overlay; default: true)")
+            .define("deferredHeatShader", true);
 
         builder.pop();
         SPEC = builder.build();

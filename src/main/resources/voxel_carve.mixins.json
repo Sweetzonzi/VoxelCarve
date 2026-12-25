@@ -13,7 +13,9 @@
     "PistonMovingBlockEntityMixin",
     "ServerLevelVoxelDamageMixin"
   ],
-  "client": [],
+  "client": [
+    "client.LevelRendererHeatMixin"
+  ],
   "injectors": {
     "defaultRequire": 1
   }
