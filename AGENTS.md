@@ -3,6 +3,9 @@
 ## Quick start
 
 ```powershell
+# Client live testing (AutoJS + Rhino loaded automatically; optional Sodium/Iris jars in mods-client/)
+.\gradlew.bat --offline runClient
+
 # Unit tests (pure Java + Minecraft bootstrap, no server needed)
 .\gradlew.bat --offline test
 
@@ -45,8 +48,8 @@ io.github.sweetzonzi.voxel_carve/
 ├── config/                      # VoxelCarveServerConfig (SERVER, default 600t delay / 20t step) & VoxelCarveClientConfig (CLIENT)
 ├── core/                        # Bit math, solid mask cache, 2x2x2 collision, floating pruner, inward recovery grower, level manager
 ├── network/                     # SectionVoxelDamagePayload (RLE snapshot + 4-bit scorch) & SectionVoxelOpsPayload (deterministic ops + 2B RecoverGrow)
-├── client/                      # VoxelDamageBakedModel, VoxelDamageMeshBuilder (scorch + 2-tier rim), VoxelHeatOverlayRenderer (AFTER_BLOCK_ENTITIES)
-├── mixin/                       # Arrow hole, BlockGetter clip, ClipContext mode, BlockStateBase 2x2x2 collision/light, ServerLevel state change
+├── client/                      # VoxelDamageBakedModel, VoxelDamageMeshBuilder (scorch + 2-tier rim), VoxelDeferredHeatRenderer + VoxelHeatFieldStore (default screen-space deferred heat, 16384 blocks), VoxelHeatOverlayRenderer (legacy fallback)
+├── mixin/                       # Arrow hole, BlockGetter clip, ClipContext mode, BlockStateBase 2x2x2 collision/light, ServerLevel state change, client/LevelRendererHeatMixin (Iris opaqueDepth & final pass)
 └── gametest/                    # Excluded from release JAR (empty_platform.nbt in data/voxel_carve/structure/)
 ```
 

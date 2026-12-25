@@ -11,6 +11,20 @@ group = mod_group_id
 repositories {
     mavenLocal()
     mavenCentral()
+    maven {
+        name = 'Sighs Maven'
+        url = 'https://maven.sighs.cc/repository/maven-releases/'
+        content {
+            includeGroup 'com.sighs.autojs'
+        }
+    }
+    maven {
+        name = 'Modrinth'
+        url = 'https://api.modrinth.com/maven'
+        content {
+            includeGroup 'maven.modrinth'
+        }
+    }
 }
 
 base {
@@ -59,9 +73,25 @@ neoForge {
 
 sourceSets.main.resources { srcDir 'src/generated/resources' }
 
+// ---- 开发期仅客户端验收 mod（不进发布产物、不进 runServer / runGameTestServer / test）----
+configurations {
+    devClientMods {
+        canBeConsumed = false
+        canBeResolved = true
+    }
+}
+
 dependencies {
     testImplementation 'org.junit.jupiter:junit-jupiter:5.10.2'
     testRuntimeOnly 'org.junit.platform:junit-platform-launcher:1.10.2'
+
+    devClientMods files(fileTree(dir: 'mods-client', includes: ['*.jar']))
+    devClientMods "com.sighs.autojs:AutoJS-neoforge-${minecraft_version}:${autojs_version}"
+    devClientMods "maven.modrinth:rhino:${rhino_version}"
+}
+
+tasks.named('runClient').configure { runClient ->
+    runClient.classpathProvider.from(configurations.devClientMods)
 }
 
 tasks.named('test', Test) {
