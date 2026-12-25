@@ -822,11 +822,12 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
         }
         LongIterator it = pendingDirtySections.iterator();
         while (it.hasNext()) {
-            SectionPos secPos = SectionPos.of(it.nextLong());
-            int minX = secPos.minBlockX();
-            int minY = secPos.minBlockY();
-            int minZ = secPos.minBlockZ();
-            mc.levelRenderer.setBlocksDirty(minX - 1, minY - 1, minZ - 1, minX + 16, minY + 16, minZ + 16);
+            long secLong = it.nextLong();
+            mc.levelRenderer.setSectionDirty(
+                SectionPos.x(secLong),
+                SectionPos.y(secLong),
+                SectionPos.z(secLong)
+            );
         }
         pendingDirtySections.clear();
     }
