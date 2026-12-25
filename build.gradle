@@ -14,6 +14,24 @@ repositories {
     maven {
         url = 'https://maven.neoforged.net/releases'
     }
+    maven {
+        name = 'Sighs Maven'
+        url = 'https://maven.sighs.cc/repository/maven-releases/'
+        content {
+            includeGroup 'com.sighs.autojs'
+        }
+    }
+    maven {
+        name = 'Modrinth'
+        url = 'https://api.modrinth.com/maven'
+        content {
+            includeGroup 'maven.modrinth'
+        }
+    }
+    flatDir {
+        name = 'LocalClientMods'
+        dirs 'mods-client'
+    }
 }
 
 base {
@@ -77,6 +95,16 @@ mixin {
     config "${mod_id}.mixins.json"
 }
 
+// ---- 开发期仅客户端验收 mod（不进发布产物、不进 runServer / runGameTestServer / test）----
+// 经 legacyForge 的 createRemappingConfiguration 自动把 SRG 产物重映射为开发环境命名。
+configurations {
+    devClientMods {
+        canBeConsumed = false
+        canBeResolved = true
+    }
+}
+obfuscation.createRemappingConfiguration(configurations.devClientMods)
+
 dependencies {
     compileOnly 'org.jetbrains:annotations:24.1.0'
     annotationProcessor 'org.spongepowered:mixin:0.8.5:processor'
@@ -84,6 +112,22 @@ dependencies {
     testCompileOnly 'org.jetbrains:annotations:24.1.0'
     testImplementation 'org.junit.jupiter:junit-jupiter:5.10.2'
     testRuntimeOnly 'org.junit.platform:junit-platform-launcher:1.10.2'
+
+    modDevClientMods "com.sighs.autojs:AutoJS-forge-${minecraft_version}:${autojs_version}"
+    modDevClientMods "maven.modrinth:rhino:${rhino_version}"
+    fileTree(dir: 'mods-client', includes: ['*.jar']).files.sort { it.name }.each { File jarFile ->
+        String baseName = jarFile.name.substring(0, jarFile.name.length() - 4)
+        int dash = baseName.lastIndexOf('-')
+        if (dash > 0 && dash < baseName.length() - 1) {
+            modDevClientMods "local.mods_client:${baseName.substring(0, dash)}:${baseName.substring(dash + 1)}"
+        } else {
+            devClientMods files(jarFile)
+        }
+    }
+}
+
+tasks.named('runClient').configure { runClient ->
+    runClient.classpathProvider.from(configurations.devClientMods)
 }
 
 tasks.named('test', Test) {

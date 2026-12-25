@@ -8,5 +8,8 @@
 /.eclipse/
 /bin/
 
+# 开发期仅客户端第三方 mod（如 Embeddium / Oculus，jar 不入库）
+/mods-client/*.jar
+
 # MkDocs 构建输出
 /docs/site/
