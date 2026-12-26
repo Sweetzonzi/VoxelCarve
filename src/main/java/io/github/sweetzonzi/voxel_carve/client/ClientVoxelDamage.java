@@ -454,6 +454,7 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
                 float[] heatRadii = emitHeat ? new float[n] : null;
                 float[] heatRadialExtents = emitHeat ? new float[n] : null;
                 int heatCount = 0;
+                boolean impact = s.impactEffects() == VoxelCarveProfile.ImpactEffects.DEFAULT;
                 int batchCarved = 0, bestCarved = 0;
                 BlockState bestState = null;
                 double bestX = 0, bestY = 0, bestZ = 0;
@@ -473,7 +474,7 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
                     ClientBlockDamage existing = curSec != null ? curSec.get(localIdx) : null;
                     long[] delta = replay.delta(i, mutablePos, solidEntry.mask, existing != null ? existing.holes : null);
                     if (delta == null) continue;
-                    int newlyCarved = VoxelBitMath.countBits(delta);
+                    int newlyCarved = impact ? VoxelBitMath.countBits(delta) : 0;
                     int blockScorch = replay.scorchLevelFor(mutablePos);
                     applyClientDelta(secLong, localIdx, mutablePos, solidEntry, existing, delta, halfThreshold, blockScorch);
                     if (heatLocalIndices != null) {

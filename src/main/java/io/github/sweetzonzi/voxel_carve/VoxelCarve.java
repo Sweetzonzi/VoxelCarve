@@ -82,7 +82,7 @@ public final class VoxelCarve {
     }
 
     private void onRegisterPayloads(RegisterPayloadHandlersEvent event) {
-        PayloadRegistrar registrar = event.registrar("2");
+        PayloadRegistrar registrar = event.registrar("4");
         registrar.playToClient(
             SectionVoxelDamagePayload.TYPE,
             SectionVoxelDamagePayload.STREAM_CODEC,

@@ -20,12 +20,35 @@ package io.github.sweetzonzi.voxel_carve.api;
  *
  * @param roughness 边缘毛刺强度，范围 {@code [0, 1]}：{@code 0} 关闭扰动（块状分组仍保留），
  *                  {@code 0.3~0.5} 表示粗糙崩裂边缘（如弹孔、爆破缺口）
+ * @param impactEffects 客户端雕刻声效与碎屑
  * @param surface   几何切面，独立于焦黑和红热
  * @param seed      世界空间噪声种子，确保跨方块与跨 Section 边界的毛刺连续且双端确定性一致
  * @param scorch    静态焦黑烟熏强度，范围 {@code [0, 1]}：{@code 0} 为原材质自然暗壁，{@code 1} 为重度炭黑焦痕
  * @param heat      初始红热发光强度，范围 {@code [0, 1]}：{@code 0} 不发光，{@code 0.4} 暗红余温，{@code 1} 炽白熔融冷却
  */
-public record VoxelCarveProfile(float roughness, int seed, float scorch, float heat, VoxelSurfaceStyle surface) {
+public record VoxelCarveProfile(float roughness, int seed, float scorch, float heat, VoxelSurfaceStyle surface,
+                                ImpactEffects impactEffects) {
+
+    /** 每条指令独立控制命中反馈，切面、焦黑与热场由各自参数决定。 */
+    public enum ImpactEffects {
+        /** 按客户端距离和频率限制播放命中声并生成碎屑。 */
+        DEFAULT,
+        /** 跳过本条指令的命中声和碎屑。 */
+        NONE
+    }
+
+    /** 使用默认命中反馈。 */
+    public VoxelCarveProfile(float roughness, int seed, float scorch, float heat, VoxelSurfaceStyle surface) {
+        this(roughness, seed, scorch, heat, surface, ImpactEffects.DEFAULT);
+    }
+
+    /**
+     * @param effects 本次雕刻的命中反馈
+     * @return 保留切面、扰动和热场参数的新轮廓
+     */
+    public VoxelCarveProfile withImpactEffects(ImpactEffects effects) {
+        return new VoxelCarveProfile(roughness, seed, scorch, heat, surface, effects);
+    }
 
     /** 平整无毛刺切口单例（{@code roughness = 0, seed = 0, scorch = 0, heat = 0}，适用于冷切割或标准几何测试）。 */
     public static final VoxelCarveProfile CLEAN = new VoxelCarveProfile(0f, 0, 0f, 0f);
@@ -34,6 +57,7 @@ public record VoxelCarveProfile(float roughness, int seed, float scorch, float h
      * 规范构造器：自动将 {@code roughness}、{@code scorch}、{@code heat} 钳位到 {@code [0, 1]}（NaN/Infinity 归零）。
      *
      * @param roughness 边缘毛刺强度，范围 {@code [0, 1]}
+     * @param impactEffects 客户端命中反馈
      * @param surface   几何切面
      * @param seed      世界空间噪声种子
      * @param scorch    静态焦黑烟熏强度，范围 {@code [0, 1]}
@@ -41,13 +65,14 @@ public record VoxelCarveProfile(float roughness, int seed, float scorch, float h
      */
     public VoxelCarveProfile {
         java.util.Objects.requireNonNull(surface, "surface");
+        java.util.Objects.requireNonNull(impactEffects, "impactEffects");
         roughness = clamp01(roughness);
         scorch = clamp01(scorch);
         heat = clamp01(heat);
     }
 
     /**
-     * 使用原有的双频扰动。
+     * 使用标准双频扰动。
      * @param roughness 边缘毛刺强度
      * @param seed 世界空间种子
      * @param scorch 静态焦黑强度
@@ -63,7 +88,7 @@ public record VoxelCarveProfile(float roughness, int seed, float scorch, float h
      * @return 使用目标切面的轮廓
      */
     public VoxelCarveProfile withSurface(VoxelSurfaceStyle style) {
-        return new VoxelCarveProfile(roughness, seed, scorch, heat, style);
+        return new VoxelCarveProfile(roughness, seed, scorch, heat, style, impactEffects);
     }
 
     /**
@@ -110,23 +135,23 @@ public record VoxelCarveProfile(float roughness, int seed, float scorch, float h
     }
 
     /**
-     * 返回替换焦黑强度后的新轮廓（原对象不变）。
+     * 返回使用指定焦黑强度的新轮廓。
      *
      * @param scorch 静态焦黑强度，范围 {@code [0, 1]}
      * @return 新的 {@link VoxelCarveProfile} 实例
      */
     public VoxelCarveProfile withScorch(float scorch) {
-        return new VoxelCarveProfile(this.roughness, this.seed, scorch, this.heat, surface);
+        return new VoxelCarveProfile(this.roughness, this.seed, scorch, this.heat, surface, impactEffects);
     }
 
     /**
-     * 返回替换初始红热强度后的新轮廓（原对象不变）。
+     * 返回使用指定初始红热强度的新轮廓。
      *
      * @param heat 初始红热强度，范围 {@code [0, 1]}
      * @return 新的 {@link VoxelCarveProfile} 实例
      */
     public VoxelCarveProfile withHeat(float heat) {
-        return new VoxelCarveProfile(this.roughness, this.seed, this.scorch, heat, surface);
+        return new VoxelCarveProfile(this.roughness, this.seed, this.scorch, heat, surface, impactEffects);
     }
 
     /**

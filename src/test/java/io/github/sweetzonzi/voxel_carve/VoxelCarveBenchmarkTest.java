@@ -122,6 +122,13 @@ class VoxelCarveBenchmarkTest {
         System.out.println("\n[1] CPU Time & Per-Call Heap Allocation (warmed up)");
         System.out.printf("  %-52s | %15s | %14s | %12s%n", "Operation", "ns/op", "us/op", "alloc B/op");
         System.out.println("  " + "-".repeat(102));
+        var stroke = VoxelCarveMath.surfaceStroke(new Vec3(0, 1, .5), new Vec3(1, 1, .5), .35f, .125f);
+        bench("Surface stroke (1 m, 0.35 m x 0.125 m)", 10_000, 100_000, () ->
+            blackhole += VoxelBitMath.countBits(VoxelCarveMath.computeSurfaceDelta(BlockPos.ZERO, fullSolid, null, stroke)));
+        var rut = VoxelCarveProfile.rough(.75f, 0).withScorch(4f / 15).withImpactEffects(VoxelCarveProfile.ImpactEffects.NONE);
+        bench("Surface stroke (STANDARD, roughness 0.75)", 10_000, 100_000, () ->
+            blackhole += VoxelBitMath.countBits(VoxelCarveMath.computeSurfaceDelta(BlockPos.ZERO, fullSolid, null, stroke, rut)));
+
 
         // 1A. 射线切片遍历（无损快路径 vs 受损块）
         VoxelBlockProvider intactWall = new VoxelBlockProvider() {

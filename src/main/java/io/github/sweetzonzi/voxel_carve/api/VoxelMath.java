@@ -196,6 +196,14 @@ public final class VoxelMath {
     }
 
     /**
+     * @param state 方块原始状态
+     * @return 从底部连续实心且覆盖整个水平面的顶高，单位 1/16 格。其他形状返回 0
+     */
+    public static int flatTop16(@NotNull BlockState state) {
+        return VoxelSolidMaskCache.get(state).flatTop16;
+    }
+
+    /**
      * 读取指定 {@link BlockState} 的 {@code 16×16×16} 原始实心微体素总数（全线程安全）。
      *
      * @param state 目标方块状态（不可为 {@code null}）

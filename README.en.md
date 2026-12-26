@@ -98,9 +98,21 @@ TerrainVoxelDamage.carveCone(serverLevel, entryPos, exitPos, 0.12f, 0.22f, apfsd
 VoxelCarveCollector.enqueueCone(serverLevel, entryPos, exitPos, 0.12f, 0.22f, apfsds);
 ```
 
-## Surface styles and shared fields in 1.1.0
+## Surface strokes and per-operation feedback (1.2.1)
 
-For local development, run `./gradlew publishToMavenLocal`, enable `mavenLocal()` in the consumer, and use version `1.1.0` for both dependencies above. Upgrade both peers to network protocol 2. Existing two- and four-argument profile constructors retain `STANDARD` sampling. Record patterns must account for the new surface component.
+For local development, run `./gradlew publishToMavenLocal`, enable `mavenLocal()` in the consumer, and set both dependencies to `1.2.1`. Both peers must use network protocol 4.
+
+```java
+var rut = VoxelCarveProfile.rough(0.75f, 0).withScorch(4f / 15)
+    .withImpactEffects(VoxelCarveProfile.ImpactEffects.NONE);
+TerrainVoxelDamage.carveSurfaceStroke(serverLevel, start, end, 0.35f, 0.125f, targets, rut);
+```
+
+Call this on the server thread with endpoints at the same surface elevation. Supply a `Map<BlockPos, BlockState>` of authorized flat targets and their expected states. Each segment supports up to 8 blocks of travel, 2 blocks of full width, half a block of depth and 64 targets. Rim noise stays inside the specified envelope. Share a seed across segments. `ImpactEffects.NONE` suppresses impact sounds and debris independently of the surface, scorch and heat. The overload accepting only `ImpactEffects` uses `CLEAN` geometry.
+
+## Surface styles and shared fields
+
+Spheres, per-block spheres, cylinders, cones, surface strokes and fields all accept `VoxelCarveProfile`. The default surface is `STANDARD`. The `CLEAN` preset uses `STANDARD` with zero roughness, seed, scorch and heat, plus default impact feedback.
 
 ```java
 var profile = VoxelCarveProfile.blast(0.55f, seed).withSurface(VoxelSurfaceStyle.BLOCKY);

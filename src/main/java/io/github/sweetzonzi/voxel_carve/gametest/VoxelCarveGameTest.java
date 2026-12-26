@@ -11,7 +11,9 @@ import java.util.List;
 import io.github.sweetzonzi.voxel_carve.api.async.VoxelCarveCollector;
 import io.github.sweetzonzi.voxel_carve.api.async.VoxelCarveOpMeta;
 import io.github.sweetzonzi.voxel_carve.api.async.VoxelDamageListener;
+import io.github.sweetzonzi.voxel_carve.core.LevelVoxelDamageManager;
 import io.github.sweetzonzi.voxel_carve.core.PistonDamageCarrier;
+import io.github.sweetzonzi.voxel_carve.core.VoxelCarveMath;
 import io.github.sweetzonzi.voxel_carve.core.VoxelDamageSettings;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
@@ -53,6 +55,103 @@ public final class VoxelCarveGameTest {
 
     private static final String TEMPLATE = "empty_platform";
     private static final String BATCH = "voxelCarve";
+
+    @GameTest(template = TEMPLATE, batch = BATCH, timeoutTicks = 120)
+    public static void profiledStrokesPreserveTargetsAndStrongerScorch(GameTestHelper helper) {
+        ServerLevel level = helper.getLevel();
+        clearArea(helper);
+        BlockState dirt = Blocks.DIRT.defaultBlockState();
+        var manager = LevelVoxelDamageManager.get(level);
+        for (var style : VoxelSurfaceStyle.values()) {
+            BlockPos pos = helper.absolutePos(new BlockPos(1, 2, 1 + style.id()));
+            level.setBlockAndUpdate(pos, dirt);
+            level.setBlockAndUpdate(pos.east(), Blocks.STONE.defaultBlockState());
+            var profile = VoxelCarveProfile.rough(.75f, 0).withScorch(4f / 15)
+                .withSurface(style).withImpactEffects(VoxelCarveProfile.ImpactEffects.NONE);
+            var targets = java.util.Map.of(pos, dirt);
+            Vec3 start = pos.getCenter().add(-.5, .5, 0), end = start.add(2, 0, 0);
+            var stroke = VoxelCarveMath.surfaceStroke(start, end, .75f, .125f);
+            long[] expected = VoxelCarveMath.computeSurfaceDelta(pos, VoxelMath.FULL_BLOCK_MASK, null, stroke, profile);
+            var result = TerrainVoxelDamage.carveSurfaceStroke(level, start, end, .75f, .125f, targets, profile);
+            var damage = manager.getDamage(pos);
+            helper.assertTrue(result.affectedBlocks() == 1 && damage != null && damage.scorchLevel == 4
+                && java.util.Arrays.equals(expected, damage.carvedMask), "Stroke profile lost " + style);
+            helper.assertTrue(!manager.hasDamage(pos.east()), "Stroke escaped target map");
+            helper.assertTrue(!TerrainVoxelDamage.carveSurfaceStroke(level, end, start, .75f, .125f, targets, profile)
+                .hasCarved(), "Reversing a stroke changed its geometry");
+            TerrainVoxelDamage.carveSphereInBlock(level, pos, pos.getCenter(), .1f, VoxelCarveProfile.CLEAN.withScorch(.8f));
+            helper.assertTrue(TerrainVoxelDamage.carveSurfaceStroke(level, start, end, .75f, .25f, targets, profile)
+                .hasCarved() && manager.getDamage(pos).scorchLevel == 12, "Stroke weakened a ballistic mark");
+        }
+        helper.succeed();
+    }
+
+    @GameTest(template = TEMPLATE, batch = BATCH, timeoutTicks = 120)
+    public static void precomputedScorchMatchesMetadataAndSkipsDuplicateEdits(GameTestHelper helper) {
+        ServerLevel level = helper.getLevel();
+        clearArea(helper);
+        BlockPos pos = helper.absolutePos(new BlockPos(2, 2, 2));
+        BlockState stone = Blocks.STONE.defaultBlockState();
+        level.setBlockAndUpdate(pos, stone);
+        var profile = VoxelCarveProfile.rough(.5f, 128).withScorch(.4f).withSurface(VoxelSurfaceStyle.CHIPPED);
+        var radius = VoxelMath.quantizeRadius(.2f);
+        var mask = VoxelMath.computeSphereDelta(pos, VoxelMath.FULL_BLOCK_MASK, null, null, pos.getCenter(),
+            VoxelMath.dequantizeRadius(radius), profile);
+        VoxelCarveCollector.enqueueBlockDelta(level, pos, stone, mask, 0,
+            new VoxelCarveOpMeta.Sphere(pos.getCenter(), radius, profile));
+        VoxelCarveCollector.drainPending(level);
+        var damage = LevelVoxelDamageManager.get(level).getDamage(pos);
+        helper.assertTrue(damage != null && damage.scorchLevel == 6, "Stored and replayed scorch differ");
+        VoxelCarveCollector.enqueueBlockDelta(level, pos, stone, mask.clone(), 15,
+            new VoxelCarveOpMeta.Sphere(pos.getCenter(), radius, profile.withScorch(1)));
+        VoxelCarveCollector.drainPending(level);
+        helper.assertTrue(damage.scorchLevel == 6, "Duplicate edit changed scorch without a replay op");
+        helper.succeed();
+    }
+
+    @GameTest(template = TEMPLATE, batch = BATCH, timeoutTicks = 120)
+    public static void surfaceStrokeHonorsStateAndPermission(GameTestHelper helper) {
+        ServerLevel level = helper.getLevel();
+        clearArea(helper);
+        BlockPos p = helper.absolutePos(new BlockPos(1, 2, 2));
+        BlockState dirt = Blocks.DIRT.defaultBlockState();
+        for (int i = 0; i < 4; i++) {
+            level.setBlockAndUpdate(p.east(i).below(), Blocks.STONE.defaultBlockState());
+            level.setBlockAndUpdate(p.east(i), i == 1 ? Blocks.STONE.defaultBlockState() : dirt);
+        }
+        var targets = java.util.Map.of(p, dirt, p.east(2), Blocks.GRASS_BLOCK.defaultBlockState(), p.east(3), dirt);
+        Vec3 start = p.getCenter().add(-.5, .5, 0), end = start.add(4, 0, 0);
+        var quiet = VoxelCarveProfile.ImpactEffects.NONE;
+        var hits = new int[2];
+        VoxelDamageListener listener = new VoxelDamageListener() {
+            @Override public void onServerSectionDamageChanged(ServerLevel l, SectionPos sec) { hits[0]++; }
+            @Override public void onServerSectionCollisionChanged(ServerLevel l, SectionPos sec) { hits[1]++; }
+        };
+        VoxelCarveCollector.registerListener(listener);
+        try {
+            var result = TerrainVoxelDamage.carveSurfaceStroke(level, start, end, .35f, .0625f, targets, quiet);
+            helper.assertTrue(result.equals(new VoxelCarveResult(2, 128, 0)), "Unexpected stroke " + result);
+            helper.assertTrue(!TerrainVoxelDamage.hasDamage(level, p.east())
+                && !TerrainVoxelDamage.hasDamage(level, p.east(2)), "Unauthorized or stale target changed");
+            helper.assertTrue(hits[0] == 2 && hits[1] == 0, "Shallow stroke must only dirty damage");
+            helper.assertTrue(!TerrainVoxelDamage.carveSurfaceStroke(level, end, start, .35f, .0625f, targets, quiet)
+                .hasCarved() && hits[0] == 2, "Duplicate stroke dirtied a section");
+            var deep = TerrainVoxelDamage.carveSurfaceStroke(level, start, end, .35f, .125f, targets, quiet);
+            helper.assertTrue(deep.newlyCarvedVoxels() == 192, "Expected only the deeper difference");
+            var mud = Blocks.MUD.defaultBlockState();
+            level.setBlockAndUpdate(p.east(2), mud);
+            var one = java.util.Map.of(p.east(2), mud);
+            Vec3 at = p.east(2).getCenter().add(0, .5, 0);
+            helper.assertTrue(!TerrainVoxelDamage.carveSurfaceStroke(level, at, at, .35f, .125f, one, quiet)
+                .hasCarved(), "Mismatched top height accepted");
+            at = at.add(0, -.125, 0);
+            helper.assertTrue(TerrainVoxelDamage.carveSurfaceStroke(level, at, at, .35f, .125f, one, quiet)
+                .hasCarved(), "Expected a stationary pit in mud");
+        } finally {
+            VoxelCarveCollector.unregisterListener(listener);
+        }
+        helper.succeed();
+    }
 
     @GameTest(template = TEMPLATE, batch = BATCH, timeoutTicks = 120)
     public static void fieldHonorsTargetsAndAssumedAir(GameTestHelper helper) {
@@ -262,6 +361,9 @@ public final class VoxelCarveGameTest {
 
         BlockPos freePos = helper.absolutePos(new BlockPos(1, 1, 2));
         BlockPos blockedPos = helper.absolutePos(new BlockPos(3, 1, 2));
+        BlockPos rut = helper.absolutePos(new BlockPos(2, 1, 3));
+        helper.setBlock(2, 0, 3, Blocks.STONE);
+        helper.setBlock(2, 1, 3, Blocks.DIRT);
         helper.setBlock(1, 0, 2, Blocks.STONE_BRICKS);
         helper.setBlock(3, 0, 2, Blocks.STONE_BRICKS);
         helper.setBlock(1, 1, 2, Blocks.STONE);
@@ -273,6 +375,11 @@ public final class VoxelCarveGameTest {
         ));
 
         try {
+            Vec3 top = rut.getCenter().add(0, .5, 0);
+            helper.assertTrue(TerrainVoxelDamage.carveSurfaceStroke(level, top, top, .5f, .125f,
+                java.util.Map.of(rut, Blocks.DIRT.defaultBlockState()), VoxelCarveProfile.ImpactEffects.NONE)
+                .hasCarved(), "Expected a rut to recover");
+
             // freePos 挖一个细孔（应几步内平滑渐进闭合）
             TerrainVoxelDamage.carveTunnel(
                 level,
@@ -307,6 +414,9 @@ public final class VoxelCarveGameTest {
                 }
 
                 // 在猪被移除前，blockedPos 的碰撞不得升级回满块（防卡死护栏生效）
+                if (!TerrainVoxelDamage.hasDamage(level, freePos)) {
+                    helper.assertTrue(!TerrainVoxelDamage.hasDamage(level, rut), "Expected shallow rut to recover");
+                }
                 if (!releasedPig[0]) {
                     BlockState bs = level.getBlockState(blockedPos);
                     double maxY = bs.getCollisionShape(level, blockedPos, CollisionContext.empty()).max(Direction.Axis.Y);

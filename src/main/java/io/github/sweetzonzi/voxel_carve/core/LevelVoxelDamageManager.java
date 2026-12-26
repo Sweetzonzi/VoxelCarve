@@ -666,7 +666,7 @@ public final class LevelVoxelDamageManager {
                 e.getLongKey(),
                 new SectionVoxelOpsPayload.Op.PerBlockSphere(
                     center.x, center.y, center.z, profile.roughness(), profile.seed(), indices, radii, styleByte,
-                    profile.surface(), pruneRes.forSection(e.getLongKey(), indices)
+                    profile.surface(), profile.impactEffects(), pruneRes.forSection(e.getLongKey(), indices)
                 )
             );
         }
@@ -719,7 +719,7 @@ public final class LevelVoxelDamageManager {
             secLong,
             new SectionVoxelOpsPayload.Op.PerBlockSphere(
                 center.x, center.y, center.z, profile.roughness(), profile.seed(),
-                new short[]{localIdx}, new short[]{qRadius}, styleByte, profile.surface(),
+                new short[]{localIdx}, new short[]{qRadius}, styleByte, profile.surface(), profile.impactEffects(),
                 new VoxelPruneSupport[]{prune.support.get(immutablePos)}
             )
         );
@@ -808,7 +808,7 @@ public final class LevelVoxelDamageManager {
                 e.getLongKey(),
                 new SectionVoxelOpsPayload.Op.PerBlockSphere(
                     origin.x, origin.y, origin.z, profile.roughness(), profile.seed(), indices, radii, styleByte,
-                    profile.surface(), pruneRes.forSection(e.getLongKey(), indices)
+                    profile.surface(), profile.impactEffects(), pruneRes.forSection(e.getLongKey(), indices)
                 )
             );
         }
@@ -902,7 +902,7 @@ public final class LevelVoxelDamageManager {
                 new SectionVoxelOpsPayload.Op.ConeCarve(
                     start.x, start.y, start.z, end.x, end.y, end.z,
                     startRadius, endRadius, profile.roughness(), profile.seed(), indices, styleByte,
-                    profile.surface(), pruneRes.forSection(e.getLongKey(), indices)
+                    profile.surface(), profile.impactEffects(), pruneRes.forSection(e.getLongKey(), indices)
                 )
             );
         }
@@ -910,6 +910,81 @@ public final class LevelVoxelDamageManager {
             enqueueSurfaceMarksForVoids(collapsedPositions, start.lerp(end, 0.5), styleByte);
         }
         return stats[0] == 0 ? VoxelCarveResult.EMPTY : new VoxelCarveResult(stats[0], stats[1], stats[2]);
+    }
+
+    /**
+     * Commit a smooth horizontal stroke on the level thread.
+     * @param start start point on the original surface
+     * @param end end point at the same height
+     * @param width full width in blocks
+     * @param depth depth in blocks
+     * @param targets authorized positions and expected states
+     * @param effects impact feedback
+     * @return aggregated damage including pruning
+     */
+    public VoxelCarveResult carveSurfaceStroke(Vec3 start, Vec3 end, float width, float depth,
+                                               Map<BlockPos, BlockState> targets, VoxelCarveProfile.ImpactEffects effects) {
+        return carveSurfaceStroke(start, end, width, depth, targets, VoxelCarveProfile.CLEAN.withImpactEffects(effects));
+    }
+
+    /**
+     * Apply one profile to all authorized columns and to the matching replay operations.
+     * @param start start point on the original surface
+     * @param end end point at the same height
+     * @param width maximum full width in blocks
+     * @param depth depth in blocks measured from the original surface
+     * @param targets authorized positions and expected states
+     * @param profile shared sampling, appearance and feedback parameters
+     * @return aggregated damage including pruning
+     */
+    public VoxelCarveResult carveSurfaceStroke(Vec3 start, Vec3 end, float width, float depth,
+                                               Map<BlockPos, BlockState> targets, VoxelCarveProfile profile) {
+        VoxelDamageSettings.Snapshot settings = VoxelDamageSettings.current();
+        if (!settings.enabled() || targets.isEmpty() || targets.size() > 64) return VoxelCarveResult.EMPTY;
+        java.util.Objects.requireNonNull(profile, "profile");
+        var stroke = VoxelCarveMath.surfaceStroke(start, end, width, depth);
+        if (stroke == null) return VoxelCarveResult.EMPTY;
+
+        List<BlockPos> survivors = new ArrayList<>();
+        int scorch = profile.quantizedScorch();
+        int carved = 0, collapsed = 0;
+        for (var target : targets.entrySet()) {
+            BlockPos pos = target.getKey().immutable();
+            if (!stroke.overlaps(pos.getX(), pos.getY(), pos.getZ())) continue;
+            LevelChunk chunk = getLoadedChunk(pos.getX() >> 4, pos.getZ() >> 4);
+            if (chunk == null) continue;
+            BlockState state = getBlockStateFast(chunk, pos.getX(), pos.getY(), pos.getZ());
+            if (state == null || state != target.getValue() || !isBlockCarvable(level, pos, state)) continue;
+            var solid = VoxelSolidMaskCache.get(state);
+            if (solid.flatTop16 != stroke.top16() - pos.getY() * 16) continue;
+            BlockVoxelDamage prior = getExistingDamage(chunk, pos.asLong());
+            long[] delta = VoxelCarveMath.computeSurfaceDelta(pos, solid.mask,
+                prior == null ? null : prior.carvedMask, stroke, profile);
+            if (delta == null) continue;
+            int result = applyDeltaToBlock(chunk, pos, state, delta, settings, false, scorch);
+            if (result > 0) survivors.add(pos);
+            if (result < 0) collapsed++;
+            carved += Math.abs(result);
+        }
+        if (carved == 0) return VoxelCarveResult.EMPTY;
+        PruneBatchResult prune = pruneFloatingBatch(survivors, settings);
+        survivingSections(survivors).forEach((section, list) -> {
+            short[] ids = toShortArray(list);
+            enqueueClientOp(section, new SectionVoxelOpsPayload.Op.SurfaceStroke(stroke, ids, profile,
+                prune.forSection(section, ids)));
+        });
+        return new VoxelCarveResult(survivors.size() + collapsed, carved + prune.extraPruned, collapsed + prune.extraCollapsed);
+    }
+
+    private Map<Long, List<Short>> survivingSections(List<BlockPos> survivors) {
+        Map<Long, List<Short>> sections = new HashMap<>();
+        for (BlockPos pos : survivors) {
+            if (!hasDamage(pos)) continue;
+            short id = (short) VoxelBitMath.sectionLocalIndex(pos.getX() & 15, pos.getY() & 15, pos.getZ() & 15);
+            sections.computeIfAbsent(SectionPos.asLong(pos), key -> new ArrayList<>()).add(id);
+        }
+        sections.values().forEach(list -> list.sort(Short::compare));
+        return sections;
     }
 
     /**
@@ -962,18 +1037,11 @@ public final class LevelVoxelDamageManager {
         }
         PruneBatchResult prune = pruneFloatingBatch(survivors, settings, field.assumeEmpty());
         collapsedPositions.addAll(prune.collapsedPositions);
-        Map<Long, List<Short>> sections = new HashMap<>();
-        for (BlockPos pos : survivors) {
-            if (!hasDamage(pos)) continue;
-            short id = (short) VoxelBitMath.sectionLocalIndex(pos.getX() & 15, pos.getY() & 15, pos.getZ() & 15);
-            sections.computeIfAbsent(SectionPos.asLong(pos), key -> new ArrayList<>()).add(id);
-        }
         byte styleByte = profile.packStyleByte();
-        sections.forEach((section, list) -> {
-            list.sort(Short::compare);
+        survivingSections(survivors).forEach((section, list) -> {
             short[] indices = toShortArray(list);
             enqueueClientOp(section, new SectionVoxelOpsPayload.Op.FieldCarve(field, profile.roughness(),
-                profile.seed(), indices, styleByte, profile.surface(), prune.forSection(section, indices)));
+                profile.seed(), indices, styleByte, profile.surface(), profile.impactEffects(), prune.forSection(section, indices)));
         });
         if (styleByte != 0 && (!collapsedPositions.isEmpty() || !field.assumeEmpty().isEmpty())) {
             List<BlockPos> voids = new ArrayList<>(collapsedPositions.size() + field.assumeEmpty().size());
@@ -1182,7 +1250,9 @@ public final class LevelVoxelDamageManager {
             if (currentState == null || !currentState.equals(edit.expectedState())) continue;
             if (!isBlockCarvable(level, pos, currentState)) continue;
             boolean hasOp = edit.opMeta() != null;
-            int outcome = applyDeltaToBlock(chunk, pos, currentState, edit.deltaMask(), settings, !hasOp, edit.scorchLevel());
+            // A replayable edit must persist the same scorch value the client will decode.
+            int scorch = hasOp ? VoxelCarveProfile.unpackScorchLevel(edit.opMeta().styleByte()) : edit.scorchLevel();
+            int outcome = applyDeltaToBlock(chunk, pos, currentState, edit.deltaMask(), settings, !hasOp, scorch);
             if (outcome > 0) {
                 survivedAll.add(pos);
                 if (hasOp) {
@@ -1228,7 +1298,7 @@ public final class LevelVoxelDamageManager {
                     java.util.Arrays.fill(radii, s.quantizedRadius());
                     op = new SectionVoxelOpsPayload.Op.PerBlockSphere(
                         s.originX(), s.originY(), s.originZ(),
-                        s.roughness(), s.seed(), indices, radii, s.styleByte(), s.surface(), support
+                        s.roughness(), s.seed(), indices, radii, s.styleByte(), s.surface(), s.impactEffects(), support
                     );
                 } else {
                     VoxelCarveOpMeta.Cone c = (VoxelCarveOpMeta.Cone) meta;
@@ -1236,7 +1306,7 @@ public final class LevelVoxelDamageManager {
                         c.startX(), c.startY(), c.startZ(),
                         c.endX(), c.endY(), c.endZ(),
                         c.startRadius(), c.endRadius(),
-                        c.roughness(), c.seed(), indices, c.styleByte(), c.surface(), support
+                        c.roughness(), c.seed(), indices, c.styleByte(), c.surface(), c.impactEffects(), support
                     );
                 }
                 enqueueClientOp(e.getLongKey(), op);
@@ -1774,15 +1844,15 @@ public final class LevelVoxelDamageManager {
         }
 
         int newlyCarved = blockDamage.mergeCarvedMask(deltaMask, solidEntry.mask);
-        if (scorchLevel > 0) {
-            blockDamage.mergeScorchLevel(scorchLevel);
-        }
         if (newlyCarved <= 0) {
             if (blockDamage.isEmpty()) {
                 chunkDamage.entries.remove(posKey);
                 if (newlyInserted) totalDamagedBlocks = Math.max(0, totalDamagedBlocks - 1);
             }
             return 0;
+        }
+        if (scorchLevel > 0) {
+            blockDamage.mergeScorchLevel(scorchLevel);
         }
 
         int remaining = Math.max(0, solidEntry.solidCount - blockDamage.carvedSolidCount);

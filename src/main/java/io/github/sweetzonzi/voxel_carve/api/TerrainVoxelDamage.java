@@ -297,6 +297,45 @@ public final class TerrainVoxelDamage {
     }
 
     /**
+     * 使用平整、无焦黑和余热的浅槽，只指定命中反馈。仅限服务端主线程。
+     * @param level 服务端世界
+     * @param start 起点世界坐标，顶高对齐 1/16 格
+     * @param end 终点世界坐标，段长至多 8 格
+     * @param width 全宽，单位为格，范围 (0, 2]
+     * @param depth 深度，单位为格，范围 (0, 0.5]
+     * @param targets 允许切削的坐标与预期方块状态，至多 64 项。状态失配的方块跳过
+     * @param impactEffects 本条指令的雕刻命中声与碎屑选项
+     * @return 实际变化统计，几何无效或超限返回空结果
+     */
+    public static @NotNull VoxelCarveResult carveSurfaceStroke(
+        @NotNull ServerLevel level, @NotNull Vec3 start, @NotNull Vec3 end, float width, float depth,
+        @NotNull Map<BlockPos, BlockState> targets, @NotNull VoxelCarveProfile.ImpactEffects impactEffects
+    ) {
+        return carveSurfaceStroke(level, start, end, width, depth, targets,
+            VoxelCarveProfile.CLEAN.withImpactEffects(impactEffects));
+    }
+
+    /**
+     * 沿同高平顶扫出下半椭圆浅槽。仅限服务端主线程。调用方负责授权、表面外露检查与跨高差分段。
+     * 两端重合可挖点坑。切面在指定宽深内按世界坐标采样，同种子共线分段可接续，重复盖印不加深。
+     * @param level 服务端世界
+     * @param start 起点世界坐标，顶高对齐 1/16 格
+     * @param end 终点世界坐标，段长至多 8 格
+     * @param width 全宽上限，单位为格，范围 (0, 2]
+     * @param depth 相对未受损顶面的下切深度，单位为格，范围 (0, 0.5]
+     * @param targets 允许切削的坐标与预期方块状态，至多 64 项。状态失配的方块跳过
+     * @param profile 切面、粗糙度、种子、焦黑、余热和命中反馈
+     * @return 实际变化统计，几何无效或超限返回空结果
+     */
+    public static @NotNull VoxelCarveResult carveSurfaceStroke(
+        @NotNull ServerLevel level, @NotNull Vec3 start, @NotNull Vec3 end, float width, float depth,
+        @NotNull Map<BlockPos, BlockState> targets, @NotNull VoxelCarveProfile profile
+    ) {
+        if (!level.getServer().isSameThread()) throw new IllegalStateException("Surface carving needs the server thread");
+        return LevelVoxelDamageManager.get(level).carveSurfaceStroke(start, end, width, depth, targets, profile);
+    }
+
+    /**
      * 清除指定方块的微体素损伤记录（方块替换或破坏时由 Mixin 自动调用，也可按需手动清理）。
      * <p>
      * <b>线程安全：</b>仅限服务端主线程调用。

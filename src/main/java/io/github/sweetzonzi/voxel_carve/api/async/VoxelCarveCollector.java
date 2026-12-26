@@ -158,7 +158,7 @@ public final class VoxelCarveCollector {
      * @param pos           方块世界坐标（内部自动 {@code immutable()}，不可为 {@code null}）
      * @param expectedState 工作线程快照中看到的方块状态（主线程合入时核对，防换块串孔，不可为 {@code null}）
      * @param deltaMask     本次新挖的 {@code long[64]} 位图（位序 {@code lx + (ly << 4) + (lz << 8)}，不可为 {@code null}）
-     * @param scorchLevel   静态焦黑等级，范围 {@code 0..15}
+     * @param scorchLevel   无原语时的静态焦黑等级，范围 {@code 0..15}。有原语时以其风格字节为准
      * @param opMeta        可选确定性原语元数据；非空时主线程按 Section 聚合发送轻量原语包，为 {@code null} 时走回退位图同步
      */
     public static void enqueueBlockDelta(

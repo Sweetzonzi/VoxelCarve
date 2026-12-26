@@ -24,6 +24,149 @@ public final class VoxelCarveMath {
     private VoxelCarveMath() {
     }
 
+    /**
+     * Fixed-point stroke shared by the server and replay. XZ, full width and depth use
+     * units of 1/256 block. The top is the world Y of the original upper face in sixteenths.
+     * @param ax start X
+     * @param az start Z
+     * @param bx end X
+     * @param bz end Z
+     * @param top16 original surface height
+     * @param width full width, 1 to 512
+     * @param depth absolute depth, 1 to 128
+     */
+    public record Stroke(long ax, long az, long bx, long bz, int top16, int width, int depth) {
+        private static final long LIMIT = 30_000_010L * 256;
+
+        /** @return whether the coordinates, dimensions and segment length fit the stroke limits */
+        public boolean valid() {
+            if (ax < -LIMIT || ax > LIMIT || bx < -LIMIT || bx > LIMIT
+                || az < -LIMIT || az > LIMIT || bz < -LIMIT || bz > LIMIT
+                || width < 1 || width > 512 || depth < 1 || depth > 128) return false;
+            long dx = bx - ax, dz = bz - az;
+            return Math.abs(dx) <= 2048 && Math.abs(dz) <= 2048 && dx * dx + dz * dz <= 2048L * 2048;
+        }
+
+        /**
+         * Only the block owning the face may be cut, including at exact section boundaries.
+         * @param x block X
+         * @param y block Y
+         * @param z block Z
+         * @return whether this block overlaps the stroke bounds at the original surface
+         */
+        public boolean overlaps(int x, int y, int z) {
+            return Math.floorDiv(top16 - 1, 16) == y
+                && 512L * x < 2 * Math.max(ax, bx) + width && 512L * (x + 1) > 2 * Math.min(ax, bx) - width
+                && 512L * z < 2 * Math.max(az, bz) + width && 512L * (z + 1) > 2 * Math.min(az, bz) - width;
+        }
+    }
+
+    /**
+     * Quantize once, before evaluating any sample.
+     * @param a start point on the original surface
+     * @param b end point at the same height
+     * @param width full width in blocks
+     * @param depth depth in blocks measured from the original surface
+     * @return the fixed-point stroke, or null for invalid or out-of-range geometry
+     */
+    public static @Nullable Stroke surfaceStroke(Vec3 a, Vec3 b, float width, float depth) {
+        if (a == null || b == null || !(width > 0 && width <= 2 && depth > 0 && depth <= 0.5f)
+            || a.y != b.y || a.y * 16 != (int) (a.y * 16) || !(a.distanceToSqr(b) <= 64)) return null;
+        Stroke s = new Stroke(Math.round(a.x * 256), Math.round(a.z * 256),
+            Math.round(b.x * 256), Math.round(b.z * 256), (int) (a.y * 16),
+            Math.round(width * 256), Math.round(depth * 256));
+        return s.valid() ? s : null;
+    }
+
+    /**
+     * Sample a smooth half ellipse with round end caps.
+     * @param pos target block
+     * @param solid original solid mask
+     * @param prior existing holes, if any
+     * @param s validated fixed-point stroke
+     * @return new holes, or null if unchanged
+     */
+    public static long @Nullable [] computeSurfaceDelta(BlockPos pos, long[] solid, long @Nullable [] prior, Stroke s) {
+        return computeSurfaceDelta(pos, solid, prior, s, VoxelCarveProfile.CLEAN);
+    }
+
+    /**
+     * Sample one height per column. The rim stays inside the original ellipse.
+     * @param pos target block
+     * @param solid original solid mask
+     * @param prior existing holes, if any
+     * @param s validated fixed-point stroke
+     * @param profile surface sampling parameters shared with replay
+     * @return new holes, or null if unchanged
+     */
+    public static long @Nullable [] computeSurfaceDelta(BlockPos pos, long[] solid, long @Nullable [] prior,
+                                                       Stroke s, VoxelCarveProfile profile) {
+        if (!s.overlaps(pos.getX(), pos.getY(), pos.getZ())) return null;
+        int top = s.top16 - pos.getY() * 16;
+        int ax = (int) (s.ax - pos.getX() * 256L), az = (int) (s.az - pos.getZ() * 256L);
+        int bx = (int) (s.bx - pos.getX() * 256L), bz = (int) (s.bz - pos.getZ() * 256L);
+        int dx = bx - ax, dz = bz - az, len2 = dx * dx + dz * dz;
+        int r = (s.width + 1) / 2;
+        int x0 = Math.max(0, (Math.min(ax, bx) - r) >> 4), x1 = Math.min(15, (Math.max(ax, bx) + r) >> 4);
+        int z0 = Math.max(0, (Math.min(az, bz) - r) >> 4), z1 = Math.min(15, (Math.max(az, bz) + r) >> 4);
+        long w2 = (long) s.width * s.width, h2 = (long) s.depth * s.depth;
+        float radius = s.width / 512f;
+        boolean blocky = profile.surface() == VoxelSurfaceStyle.BLOCKY;
+        int wy = s.top16 * 2 - 1;
+        // Radius may recede one voxel for STANDARD or two for coarser styles. Preserve
+        // at least half the width and never thin a two-voxel scrape further.
+        int rim = profile.surface() == VoxelSurfaceStyle.STANDARD ? 32 : 64;
+        int shrink = Math.min(rim, Math.min(s.width / 2, Math.max(0, s.width - 32)));
+        long[] delta = null;
+        for (int z = z0; z <= z1; z++) for (int x = x0; x <= x1; x++) {
+            // World lattice in 1/32 blocks, fixed at the original surface even when deepening.
+            int wx = pos.getX() * 32 + x * 2 + 1, wz = pos.getZ() * 32 + z * 2 + 1;
+            int step = blocky ? VoxelSurfaceMath.step(wx, wy, wz, radius, profile) : 2;
+            if (step > 2) {
+                wx = VoxelSurfaceMath.center(wx, step);
+                wz = VoxelSurfaceMath.center(wz, step);
+            }
+            int px = (wx & 31) * 8 - ax, pz = (wz & 31) * 8 - az;
+            int dot = px * dx + pz * dz;
+            // Squared distance as a fraction. Keep the same boundary decision when reversing a segment.
+            long num, den;
+            if (dot <= 0 || dot >= len2) {
+                if (dot > 0) { px -= dx; pz -= dz; }
+                num = px * px + pz * pz;
+                den = 1;
+            } else {
+                long cross = px * dz - pz * dx;
+                num = cross * cross;
+                den = len2;
+            }
+            if (4 * num > w2 * den) continue;
+            if (step > 2) {
+                // Bound the most distant voxel center in a horizontal group. Using the group
+                // center alone would let a wide step reach outside the authorized footprint.
+                long distance = (long) Math.ceil(Math.sqrt((double) num / den) + (step - 2) * 4 * Math.sqrt(2));
+                num = distance * distance;
+                den = 1;
+            }
+            long width2 = w2;
+            if (profile.roughness() > 0 && shrink > 0 && 16 * num > w2 * den) {
+                // No endpoint-dependent noise. Consecutive, reversed and overlapping segments
+                // see the same local width. Keep the central strip intact on narrow scrapes.
+                double offset = VoxelSurfaceMath.offset(wx, wy, wz, null, radius, profile);
+                long width = s.width + Math.clamp(Math.round(offset * 512), -shrink, 0);
+                width2 = width * width;
+            }
+            long radial = 4 * num * h2;
+            for (int y = top - 1, u = 8; y >= 0 && u <= s.depth; y--, u += 16) {
+                if (radial > width2 * den * (h2 - u * u)) break;
+                int i = VoxelBitMath.index(x, y, z);
+                if (!VoxelBitMath.isBitSet(solid, i) || VoxelBitMath.isBitSet(prior, i)) continue;
+                if (delta == null) delta = new long[VoxelBitMath.WORD_COUNT];
+                VoxelBitMath.setBit(delta, i);
+            }
+        }
+        return delta;
+    }
+
     public static float maxJitterAmplitude(float radius, float roughness) {
         if (roughness <= 0f) return 0f;
         float base = Math.max(0.75f * VOXEL_F, Math.min(0.35f, 0.40f * Math.max(0f, radius)));

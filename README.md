@@ -27,7 +27,7 @@
 
 ![不同口径与破坏风格对比](docs/media/caliber_comparison.png)
 
-### 四种表面切面风格实拍对比（`CLEAN / STANDARD / CHIPPED / BLOCKY`）
+### 平滑基准与三种切面实拍对比（`CLEAN / STANDARD / CHIPPED / BLOCKY`）
 
 | 球形坑（`carveSphere`，r = 2.12，seed = 42） | 自由双腔（`VoxelFieldCarve.fromCorners`，seed = 42） |
 | :---: | :---: |
@@ -83,7 +83,7 @@ dependencies {
 }
 ```
 
-开发版 `1.1.0` 包含下文的表面风格和自由空腔。联调时在本库运行 `./gradlew publishToMavenLocal`，在调用方启用 `mavenLocal()` 并将两个依赖版本改为 `1.1.0`。协议版本已升为 `2`，服务端和客户端需同时升级。旧的二参、四参轮廓构造器保留，使用 record 解构的源码需适配新增的 `surface` 分量。
+地表扫掠与静默反馈的本地联调使用 `1.2.1`、网络协议 `4`。在本库运行 `./gradlew publishToMavenLocal`，在调用方启用 `mavenLocal()` 并将两处依赖版本设为 `1.2.1`。服务端和客户端都需要协议 4 的制品。
 
 ## 快速上手
 
@@ -104,9 +104,19 @@ TerrainVoxelDamage.carveCone(serverLevel, entryPos, exitPos, 0.12f, 0.22f, apfsd
 TerrainVoxelDamage.carveSpherePerBlock(serverLevel, blastCenter, perBlockRadii, VoxelCarveProfile.blast(0.65f, seed));
 ```
 
-### 1.1.0 通用切面与自由空腔
+### 地表浅槽与静默反馈（1.2.1）
 
-球、单块球、逐块球、直孔、变径孔和自由空腔都接收同一个 `VoxelCarveProfile`。旧调用默认使用 `STANDARD`。焦黑和余热仍独立占用原 `styleByte` 的高低各四位。
+```java
+var rut = VoxelCarveProfile.rough(0.75f, 0).withScorch(4f / 15)
+    .withImpactEffects(VoxelCarveProfile.ImpactEffects.NONE);
+TerrainVoxelDamage.carveSurfaceStroke(serverLevel, start, end, 0.35f, 0.125f, targets, rut);
+```
+
+在服务端主线程传入同高顶面端点与 `Map<BlockPos, BlockState> targets`。调用方只列出允许切削的平顶地块及其预期状态。全宽上限 2 格，深度上限半格，每段长至多 8 格，目标至多 64 块。切面只在宽深范围内扰动，分段共用种子。`ImpactEffects.NONE` 仅关闭该次雕刻的命中声与碎屑。只传 `ImpactEffects` 的重载使用 `CLEAN` 轮廓。
+
+### 通用切面与自由空腔
+
+球、单块球、逐块球、直孔、变径孔、地表浅槽和自由空腔都接收 `VoxelCarveProfile`。默认切面为 `STANDARD`。`CLEAN` 是粗糙度、种子、焦黑和余热均为零的 `STANDARD` 预设，使用默认命中反馈。焦黑和余热分别占用 `styleByte` 的高、低四位。
 
 | 想要的效果 | 轮廓 |
 | --- | --- |
