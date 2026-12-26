@@ -1,6 +1,7 @@
 package io.github.sweetzonzi.voxel_carve.client;
 
 import io.github.sweetzonzi.voxel_carve.core.VoxelSolidMaskCache;
+import io.github.sweetzonzi.voxel_carve.core.VoxelBitMath;
 import net.minecraft.client.renderer.RenderType;
 import net.minecraft.client.renderer.block.model.BakedQuad;
 import net.minecraft.client.renderer.texture.TextureAtlasSprite;
@@ -10,6 +11,7 @@ import net.minecraft.core.Direction;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.level.BlockAndTintGetter;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.neoforged.neoforge.client.ChunkRenderTypeSet;
 import net.neoforged.neoforge.client.model.BakedModelWrapper;
@@ -111,7 +113,8 @@ public final class VoxelDamageBakedModel extends BakedModelWrapper<BakedModel> {
                     revealedBits |= (1 << dirIdx);
                     ClientVoxelDamage.ClientBlockDamage nbDmg = ClientVoxelDamage.INSTANCE.get(cursor);
                     if (nbDmg != null && nbDmg.scorchLevel > 0) {
-                        int[] rows = VoxelDamageMeshBuilder.extractBoundaryHoleRows(nbDmg.holes, face.getOpposite());
+                        int[] rows = VoxelDamageMeshBuilder.extractBoundaryHoleRows(
+                            nbDmg.modelHoles(level.getBlockState(cursor)), face.getOpposite());
                         if (rows != null) {
                             if (revealedHoleRows == null) {
                                 revealedHoleRows = new int[6][];
@@ -139,9 +142,12 @@ public final class VoxelDamageBakedModel extends BakedModelWrapper<BakedModel> {
             }
         }
 
-        long[] solid = self != null ? VoxelSolidMaskCache.getMask(state) : null;
+        // 顶面裁剪、内壁和邻面显露必须使用同一套模型坐标。
+        long[] holes = self != null ? self.modelHoles(state) : null;
+        long[] solid = self == null ? null
+            : state.is(Blocks.MUD) ? VoxelBitMath.FULL_BLOCK_MASK : VoxelSolidMaskCache.getMask(state);
         DamageData payload = new DamageData(
-            self != null ? self.holes : null,
+            holes,
             self != null ? self.version : 0,
             solid,
             revealedBits,

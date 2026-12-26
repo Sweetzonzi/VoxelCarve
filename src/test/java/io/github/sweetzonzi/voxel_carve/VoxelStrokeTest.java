@@ -5,6 +5,7 @@ import io.github.sweetzonzi.voxel_carve.api.VoxelCarveProfile.ImpactEffects;
 import io.github.sweetzonzi.voxel_carve.api.VoxelFieldCarve;
 import io.github.sweetzonzi.voxel_carve.api.VoxelMath;
 import io.github.sweetzonzi.voxel_carve.api.VoxelSurfaceStyle;
+import io.github.sweetzonzi.voxel_carve.api.VoxelTread;
 import io.github.sweetzonzi.voxel_carve.api.async.VoxelCarveOpMeta;
 import io.github.sweetzonzi.voxel_carve.core.VoxelCarveMath;
 import io.github.sweetzonzi.voxel_carve.core.VoxelPruneSupport;
@@ -60,6 +61,124 @@ class VoxelStrokeTest {
             assertFalse(buf.isReadable());
             return packet.ops();
         } finally { buf.release(); }
+    }
+
+    @Test
+    void treadLeavesTransverseRidgesAtTheSpecifiedDepthAndStopsAtItsEnds() {
+        var tread = VoxelTread.of(3.0 / 16, 0);
+        var one = surfaceStroke(A, B, .625f, 1f / 16, tread);
+        var two = surfaceStroke(A, B, .625f, 2f / 16, tread);
+        for (var p : List.of(VoxelCarveProfile.CLEAN, RUT)) {
+            long[] shallow = VoxelCarveMath.computeSurfaceDelta(BlockPos.ZERO, FULL, null, one, p);
+            long[] deep = VoxelCarveMath.computeSurfaceDelta(BlockPos.ZERO, FULL, null, two, p);
+            assertNotNull(shallow);
+            assertNotNull(deep);
+            for (int x = 0; x < 16; x++) for (int z = 6; z <= 9; z++) {
+                boolean plate = x % 3 != 1;
+                assertEquals(plate, VoxelMath.isBitSet(shallow, VoxelMath.voxelIndex(x, 15, z)));
+                assertTrue(VoxelMath.isBitSet(deep, VoxelMath.voxelIndex(x, 15, z)));
+                assertEquals(plate, VoxelMath.isBitSet(deep, VoxelMath.voxelIndex(x, 14, z)));
+                assertFalse(VoxelMath.isBitSet(deep, VoxelMath.voxelIndex(x, 13, z)));
+            }
+            assertNull(VoxelCarveMath.computeSurfaceDelta(BlockPos.ZERO.west(), FULL, null, two, p));
+            assertNull(VoxelCarveMath.computeSurfaceDelta(BlockPos.ZERO.east(), FULL, null, two, p));
+            assertNull(VoxelCarveMath.computeSurfaceDelta(BlockPos.ZERO, FULL, deep, two, p));
+            var smear = surfaceStroke(A, B, .625f, .125f);
+            long[] filled = VoxelCarveMath.computeSurfaceDelta(BlockPos.ZERO, FULL, deep, smear, p);
+            long[] continuous = VoxelCarveMath.computeSurfaceDelta(BlockPos.ZERO, FULL, null, smear, p);
+            assertNotNull(filled);
+            for (int i = 0; i < deep.length; i++) assertEquals(continuous[i], deep[i] | filled[i]);
+        }
+    }
+
+    @Test
+    void treadSpacingSurvivesSplitReverseAndCrossSectionReplay() {
+        for (var style : VoxelSurfaceStyle.values()) {
+            var profile = RUT.withSurface(style);
+            for (double pitch : new double[]{.125, .158150943, .203375246, 1}) {
+                var start = VoxelTread.of(pitch, -.03125);
+                for (int edge : new int[]{-29_999_984, 0, 29_999_984}) {
+                    var a = new Vec3(edge - 1.25, 0, -.25);
+                    var b = new Vec3(edge + 1.25, 0, .25);
+                    var mid = a.lerp(b, .375);
+                    var next = start.advance(a, mid);
+                    var end = start.advance(a, b);
+                    assertEquals(end, next.advance(mid, b));
+                    assertEquals(start, end.reversed().advance(b, a).reversed());
+                    var whole = surfaceStroke(a, b, .6875f, .125f, start);
+                    var back = surfaceStroke(b, a, .6875f, .125f, end.reversed());
+                    var left = surfaceStroke(a, mid, .6875f, .125f, start);
+                    var right = surfaceStroke(mid, b, .6875f, .125f, next);
+                    int affected = 0;
+                    for (int x = edge - 2; x < edge + 2; x++) for (int z = -1; z < 1; z++) {
+                        var pos = new BlockPos(x, -1, z);
+                        var full = VoxelCarveMath.computeSurfaceDelta(pos, FULL, null, whole, profile);
+                        assertArrayEquals(full, VoxelCarveMath.computeSurfaceDelta(pos, FULL, null, back, profile));
+                        long[] joined = new long[64];
+                        for (var part : List.of(left, right)) {
+                            var d = VoxelCarveMath.computeSurfaceDelta(pos, FULL, joined, part, profile);
+                            if (d != null) for (int i = 0; i < joined.length; i++) joined[i] |= d[i];
+                        }
+                        assertArrayEquals(full == null ? new long[64] : full, joined);
+                        if (full == null) continue;
+                        affected++;
+                        short id = (short) VoxelMath.sectionLocalIndex(x & 15, 15, z & 15);
+                        var op = new Op.SurfaceStroke(whole, new short[]{id}, profile, new VoxelPruneSupport[1]);
+                        var decoded = (Op.SurfaceStroke) decode(encode(SectionPos.of(pos), op)).getFirst();
+                        assertEquals(whole, decoded.stroke());
+                        assertArrayEquals(full, new VoxelCarveReplay(decoded).delta(0, pos, FULL, null));
+                    }
+                    assertTrue(affected >= 4);
+                }
+            }
+        }
+    }
+
+    @Test
+    void treadCostsFourBytesPerStrokeAndPreservesProfilesAndOrder() {
+        var section = SectionPos.of(BlockPos.ZERO);
+        var ids = new short[]{0};
+        var supports = new VoxelPruneSupport[1];
+        var smooth = new Op.SurfaceStroke(surfaceStroke(A, B, .625f, .125f), ids, RUT, supports);
+        for (var style : VoxelSurfaceStyle.values()) {
+            for (var profile : List.of(RUT.withSurface(style),
+                VoxelCarveProfile.rough(.6f, -81).withHeat(.8f).withScorch(.4f).withSurface(style))) {
+                for (var pattern : List.of(VoxelTread.of(.125, 0), VoxelTread.of(1, -1.0 / 65536))) {
+                    var stroke = surfaceStroke(A, B, .625f, .125f, pattern);
+                    var op = new Op.SurfaceStroke(stroke, ids, profile, supports);
+                    var bytes = encode(section, op, smooth);
+                    assertEquals(4 + 18 + 2 + (profile.seed() == 0 ? 0 : 9) + 16, bytes.length);
+                    assertEquals(7, bytes[4] & 15);
+                    var decoded = decode(bytes);
+                    var read = (Op.SurfaceStroke) decoded.getFirst();
+                    assertEquals(profile, read.profile());
+                    assertEquals(stroke, read.stroke());
+                    assertEquals(smooth.stroke(), ((Op.SurfaceStroke) decoded.getLast()).stroke());
+                    var delta = VoxelCarveMath.computeSurfaceDelta(BlockPos.ZERO, FULL, null, stroke, profile);
+                    assertArrayEquals(delta, new VoxelCarveReplay(read).delta(0, BlockPos.ZERO, FULL, null));
+                }
+            }
+        }
+    }
+
+    @Test
+    void invalidTreadsCannotCreatePointPitsOrSilentlyDecodeAsContinuousStrokes() {
+        for (double value : new double[]{0, .12499, 1.00001, Double.NaN, Double.POSITIVE_INFINITY}) {
+            assertThrows(IllegalArgumentException.class, () -> VoxelTread.of(value, 0));
+        }
+        assertThrows(IllegalArgumentException.class, () -> VoxelTread.of(.2, Double.NaN));
+        var tread = VoxelTread.of(.25, -.0625);
+        assertEquals(VoxelTread.of(.25, .1875), tread);
+        assertEquals(tread, tread.advance(A, A));
+        assertThrows(IllegalArgumentException.class, () -> tread.advance(A, A.add(0, 0, 9)));
+        assertNull(surfaceStroke(A, A.add(.001, 0, 0), .625f, .125f, tread));
+        var op = new Op.SurfaceStroke(surfaceStroke(A, B, .625f, .125f, tread),
+            new short[]{0}, RUT, new VoxelPruneSupport[1]);
+        for (int[] edit : new int[][]{{18, 8190}, {20, 16384}, {9, 0}}) {
+            var bytes = encode(SectionPos.of(BlockPos.ZERO), op);
+            java.nio.ByteBuffer.wrap(bytes).putShort(edit[0], (short) edit[1]);
+            assertThrows(IllegalArgumentException.class, () -> decode(bytes));
+        }
     }
 
     @Test

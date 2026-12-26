@@ -336,6 +336,30 @@ public final class TerrainVoxelDamage {
     }
 
     /**
+     * 在同高平顶压出与行进方向垂直的周期性板纹。仅限服务端主线程。
+     * 两端截平，板间土脊较板底高一个微体素。调用方负责地表授权、外露检查和按高差分段。
+     * 连续轨迹用 {@link VoxelTread#advance(Vec3, Vec3)} 从本段起点推进到终点。
+     *
+     * @param level 服务端世界
+     * @param start 起点世界坐标，顶高对齐 1/16 格
+     * @param end 终点世界坐标，同高且量化后段长在 (0, 8] 格内
+     * @param width 全宽上限，单位格，范围 (0, 2]
+     * @param depth 板下相对未损顶面的最大深度，单位格，范围 (0, 0.5]
+     * @param targets 允许切削的坐标与预期方块状态，至多 64 项，跳过状态失配的块
+     * @param profile 切面、粗糙度、种子、焦黑、余热和命中反馈
+     * @param tread 节距与起点相位
+     * @return 实际变化统计，无有效增量、几何无效或超限时返回空结果
+     */
+    public static @NotNull VoxelCarveResult carveTreadStroke(
+        @NotNull ServerLevel level, @NotNull Vec3 start, @NotNull Vec3 end, float width, float depth,
+        @NotNull Map<BlockPos, BlockState> targets, @NotNull VoxelCarveProfile profile, @NotNull VoxelTread tread
+    ) {
+        if (!level.getServer().isSameThread()) throw new IllegalStateException("Surface carving needs the server thread");
+        return LevelVoxelDamageManager.get(level).carveSurfaceStroke(start, end, width, depth, targets, profile,
+            java.util.Objects.requireNonNull(tread, "tread"));
+    }
+
+    /**
      * 清除指定方块的微体素损伤记录（方块替换或破坏时由 Mixin 自动调用，也可按需手动清理）。
      * <p>
      * <b>线程安全：</b>仅限服务端主线程调用。

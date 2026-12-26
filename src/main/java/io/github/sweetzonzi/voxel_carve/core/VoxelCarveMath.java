@@ -3,6 +3,7 @@ package io.github.sweetzonzi.voxel_carve.core;
 import io.github.sweetzonzi.voxel_carve.api.VoxelCarveProfile;
 import io.github.sweetzonzi.voxel_carve.api.VoxelMath;
 import io.github.sweetzonzi.voxel_carve.api.VoxelSurfaceStyle;
+import io.github.sweetzonzi.voxel_carve.api.VoxelTread;
 import io.github.sweetzonzi.voxel_carve.api.VoxelFieldCarve;
 import net.minecraft.core.BlockPos;
 import net.minecraft.tags.BlockTags;
@@ -34,9 +35,25 @@ public final class VoxelCarveMath {
      * @param top16 original surface height
      * @param width full width, 1 to 512
      * @param depth absolute depth, 1 to 128
+     * @param tread periodic transverse imprint or null for a continuous round-ended stroke
      */
-    public record Stroke(long ax, long az, long bx, long bz, int top16, int width, int depth) {
+    public record Stroke(long ax, long az, long bx, long bz, int top16, int width, int depth,
+                         @Nullable VoxelTread tread) {
         private static final long LIMIT = 30_000_010L * 256;
+
+        /**
+         * Continuous stroke with round ends.
+         * @param ax start X
+         * @param az start Z
+         * @param bx end X
+         * @param bz end Z
+         * @param top16 original surface height
+         * @param width full width, 1 to 512
+         * @param depth absolute depth, 1 to 128
+         */
+        public Stroke(long ax, long az, long bx, long bz, int top16, int width, int depth) {
+            this(ax, az, bx, bz, top16, width, depth, null);
+        }
 
         /** @return whether the coordinates, dimensions and segment length fit the stroke limits */
         public boolean valid() {
@@ -44,7 +61,8 @@ public final class VoxelCarveMath {
                 || az < -LIMIT || az > LIMIT || bz < -LIMIT || bz > LIMIT
                 || width < 1 || width > 512 || depth < 1 || depth > 128) return false;
             long dx = bx - ax, dz = bz - az;
-            return Math.abs(dx) <= 2048 && Math.abs(dz) <= 2048 && dx * dx + dz * dz <= 2048L * 2048;
+            return (tread == null || dx != 0 || dz != 0)
+                && Math.abs(dx) <= 2048 && Math.abs(dz) <= 2048 && dx * dx + dz * dz <= 2048L * 2048;
         }
 
         /**
@@ -70,12 +88,35 @@ public final class VoxelCarveMath {
      * @return the fixed-point stroke, or null for invalid or out-of-range geometry
      */
     public static @Nullable Stroke surfaceStroke(Vec3 a, Vec3 b, float width, float depth) {
+        return surfaceStroke(a, b, width, depth, null);
+    }
+
+    /**
+     * Quantize geometry for both server sampling and replay.
+     * @param a start on the original surface
+     * @param b end on the same plane
+     * @param width full width in blocks
+     * @param depth absolute depth in blocks
+     * @param tread optional pattern at the start of the stroke
+     * @return null for invalid geometry, including a tread without a travel direction
+     */
+    public static @Nullable Stroke surfaceStroke(Vec3 a, Vec3 b, float width, float depth, @Nullable VoxelTread tread) {
         if (a == null || b == null || !(width > 0 && width <= 2 && depth > 0 && depth <= 0.5f)
             || a.y != b.y || a.y * 16 != (int) (a.y * 16) || !(a.distanceToSqr(b) <= 64)) return null;
         Stroke s = new Stroke(Math.round(a.x * 256), Math.round(a.z * 256),
             Math.round(b.x * 256), Math.round(b.z * 256), (int) (a.y * 16),
-            Math.round(width * 256), Math.round(depth * 256));
+            Math.round(width * 256), Math.round(depth * 256), tread);
         return s.valid() ? s : null;
+    }
+
+    /**
+     * Shared fixed-point projection for column sampling and phase advancement.
+     * @param component one XZ component of the displacement
+     * @param lengthSquared positive squared XZ length in the same coordinate system
+     * @return signed unit tangent component in 1/256 units
+     */
+    public static int tangent256(int component, int lengthSquared) {
+        return (int) Math.rint(component * 256.0 / Math.sqrt(lengthSquared));
     }
 
     /**
@@ -106,6 +147,12 @@ public final class VoxelCarveMath {
         int ax = (int) (s.ax - pos.getX() * 256L), az = (int) (s.az - pos.getZ() * 256L);
         int bx = (int) (s.bx - pos.getX() * 256L), bz = (int) (s.bz - pos.getZ() * 256L);
         int dx = bx - ax, dz = bz - az, len2 = dx * dx + dz * dz;
+        VoxelTread tread = s.tread;
+        int tx = tread == null ? 0 : tangent256(dx, len2);
+        int tz = tread == null ? 0 : tangent256(dz, len2);
+        int pitch = tread == null ? 0 : tread.pitch();
+        int plate = pitch - Math.max(4096, pitch / 3);
+        boolean reversed = dx < 0 || (dx == 0 && dz < 0);
         int r = (s.width + 1) / 2;
         int x0 = Math.max(0, (Math.min(ax, bx) - r) >> 4), x1 = Math.min(15, (Math.max(ax, bx) + r) >> 4);
         int z0 = Math.max(0, (Math.min(az, bz) - r) >> 4), z1 = Math.min(15, (Math.max(az, bz) + r) >> 4);
@@ -119,6 +166,21 @@ public final class VoxelCarveMath {
         int shrink = Math.min(rim, Math.min(s.width / 2, Math.max(0, s.width - 32)));
         long[] delta = null;
         for (int z = z0; z <= z1; z++) for (int x = x0; x <= x1; x++) {
+            int ridge = 0;
+            if (tread != null) {
+                // Sample the real column center, including on a BLOCKY rim. Square ends
+                // prevent a short segment from stamping extra links beyond its endpoints.
+                int cx = x * 16 + 8 - ax, cz = z * 16 + 8 - az;
+                int along = cx * dx + cz * dz;
+                if (along < 0 || along > len2) continue;
+                int phase = tread.phase() + cx * tx + cz * tz;
+                // Assign exact half-open plate boundaries to the same side on a return pass.
+                int q = Math.floorMod((reversed ? -phase : phase) + plate / 2, pitch);
+                if (q >= plate) {
+                    if (s.depth < 24) continue;
+                    ridge = 16;
+                }
+            }
             // World lattice in 1/32 blocks, fixed at the original surface even when deepening.
             int wx = pos.getX() * 32 + x * 2 + 1, wz = pos.getZ() * 32 + z * 2 + 1;
             int step = blocky ? VoxelSurfaceMath.step(wx, wy, wz, radius, profile) : 2;
@@ -130,7 +192,7 @@ public final class VoxelCarveMath {
             int dot = px * dx + pz * dz;
             // Squared distance as a fraction. Keep the same boundary decision when reversing a segment.
             long num, den;
-            if (dot <= 0 || dot >= len2) {
+            if (tread == null && (dot <= 0 || dot >= len2)) {
                 if (dot > 0) { px -= dx; pz -= dz; }
                 num = px * px + pz * pz;
                 den = 1;
@@ -156,7 +218,7 @@ public final class VoxelCarveMath {
                 width2 = width * width;
             }
             long radial = 4 * num * h2;
-            for (int y = top - 1, u = 8; y >= 0 && u <= s.depth; y--, u += 16) {
+            for (int y = top - 1, u = 8 + ridge; y >= 0 && u <= s.depth; y--, u += 16) {
                 if (radial > width2 * den * (h2 - u * u)) break;
                 int i = VoxelBitMath.index(x, y, z);
                 if (!VoxelBitMath.isBitSet(solid, i) || VoxelBitMath.isBitSet(prior, i)) continue;

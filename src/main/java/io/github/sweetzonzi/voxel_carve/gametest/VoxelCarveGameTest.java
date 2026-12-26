@@ -7,6 +7,7 @@ import io.github.sweetzonzi.voxel_carve.api.VoxelCarveResult;
 import io.github.sweetzonzi.voxel_carve.api.VoxelMath;
 import io.github.sweetzonzi.voxel_carve.api.VoxelFieldCarve;
 import io.github.sweetzonzi.voxel_carve.api.VoxelSurfaceStyle;
+import io.github.sweetzonzi.voxel_carve.api.VoxelTread;
 import java.util.List;
 import io.github.sweetzonzi.voxel_carve.api.async.VoxelCarveCollector;
 import io.github.sweetzonzi.voxel_carve.api.async.VoxelCarveOpMeta;
@@ -55,6 +56,57 @@ public final class VoxelCarveGameTest {
 
     private static final String TEMPLATE = "empty_platform";
     private static final String BATCH = "voxelCarve";
+
+    @GameTest(template = TEMPLATE, batch = BATCH, timeoutTicks = 120)
+    public static void treadStampsOnlyAuthorizedMudAndSlidingFillsTheGaps(GameTestHelper helper) {
+        ServerLevel level = helper.getLevel();
+        clearArea(helper);
+        var pos = helper.absolutePos(new BlockPos(1, 2, 2));
+        var mud = Blocks.MUD.defaultBlockState();
+        for (int i = 0; i < 4; i++) {
+            level.setBlockAndUpdate(pos.east(i).below(), Blocks.STONE.defaultBlockState());
+            level.setBlockAndUpdate(pos.east(i), mud);
+        }
+        var targets = java.util.Map.of(pos, mud, pos.east(2), Blocks.DIRT.defaultBlockState(), pos.east(3), mud);
+        Vec3 a = pos.getCenter().add(-.5, .375, 0), b = a.add(4, 0, 0);
+        var tread = VoxelTread.of(.1875, 0);
+        var profile = VoxelCarveProfile.rough(.75f, 0).withScorch(4f / 15)
+            .withImpactEffects(VoxelCarveProfile.ImpactEffects.NONE);
+        var manager = LevelVoxelDamageManager.get(level);
+        var hits = new int[2];
+        VoxelDamageListener listener = new VoxelDamageListener() {
+            @Override public void onServerSectionDamageChanged(ServerLevel l, SectionPos sec) { hits[0]++; }
+            @Override public void onServerSectionCollisionChanged(ServerLevel l, SectionPos sec) { hits[1]++; }
+        };
+        VoxelCarveCollector.registerListener(listener);
+        try {
+            helper.assertTrue(!TerrainVoxelDamage.carveTreadStroke(level, a, a, .625f, .0625f, targets, profile, tread)
+                .hasCarved(), "A stopped tread must not create a point pit");
+            var result = TerrainVoxelDamage.carveTreadStroke(level, a, b, .625f, .0625f, targets, profile, tread);
+            helper.assertTrue(result.affectedBlocks() == 2 && hits[0] == 2 && hits[1] == 0,
+                "Treads should dirty only the two authorized blocks and keep half collisions");
+            helper.assertTrue(!manager.hasDamage(pos.east()) && !manager.hasDamage(pos.east(2)),
+                "Unexpected damage on unlisted or stale targets");
+            var damage = manager.getDamage(pos);
+            helper.assertTrue(damage != null && damage.scorchLevel == 4, "Missing compressed soil tint");
+            for (int x = 0; x < 16; x++) {
+                helper.assertTrue(VoxelMath.isBitSet(damage.carvedMask, VoxelMath.voxelIndex(x, 13, 8)) == (x % 3 != 1),
+                    "Wrong plate or ridge on the mud surface at x=" + x);
+            }
+            helper.assertTrue(!TerrainVoxelDamage.carveTreadStroke(level, b, a, .625f, .0625f, targets,
+                profile.withScorch(1), tread.advance(a, b).reversed()).hasCarved() && hits[0] == 2 && damage.scorchLevel == 4,
+                "Retracing a print must not refresh or darken it");
+            var slide = TerrainVoxelDamage.carveSurfaceStroke(level, a, b, .625f, .125f, targets, profile);
+            helper.assertTrue(slide.affectedBlocks() == 2 && hits[1] == 0, "Sliding should deepen only the same mud blocks");
+            for (int x = 0; x < 16; x++) {
+                helper.assertTrue(VoxelMath.isBitSet(manager.getDamage(pos).carvedMask, VoxelMath.voxelIndex(x, 12, 8)),
+                    "Sliding did not erase the ridge at x=" + x);
+            }
+        } finally {
+            VoxelCarveCollector.unregisterListener(listener);
+        }
+        helper.succeed();
+    }
 
     @GameTest(template = TEMPLATE, batch = BATCH, timeoutTicks = 120)
     public static void profiledStrokesPreserveTargetsAndStrongerScorch(GameTestHelper helper) {

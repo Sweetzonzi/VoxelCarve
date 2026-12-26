@@ -83,7 +83,7 @@ dependencies {
 }
 ```
 
-地表扫掠与静默反馈的本地联调使用 `1.2.1`、网络协议 `4`。在本库运行 `./gradlew publishToMavenLocal`，在调用方启用 `mavenLocal()` 并将两处依赖版本设为 `1.2.1`。服务端和客户端都需要协议 4 的制品。
+地表扫掠、履带板压纹和静默反馈的本地联调使用 `1.3.0`。在本库运行 `./gradlew publishToMavenLocal`，在调用方启用 `mavenLocal()` 并将两处依赖版本设为 `1.3.0`。服务端和客户端都需要协议 5 的制品。
 
 ## 快速上手
 
@@ -113,6 +113,16 @@ TerrainVoxelDamage.carveSurfaceStroke(serverLevel, start, end, 0.35f, 0.125f, ta
 ```
 
 在服务端主线程传入同高顶面端点与 `Map<BlockPos, BlockState> targets`。调用方只列出允许切削的平顶地块及其预期状态。全宽上限 2 格，深度上限半格，每段长至多 8 格，目标至多 64 块。切面只在宽深范围内扰动，分段共用种子。`ImpactEffects.NONE` 仅关闭该次雕刻的命中声与碎屑。只传 `ImpactEffects` 的重载使用 `CLEAN` 轮廓。
+
+### 履带板压纹（1.3.0）
+
+```java
+var tread = VoxelTread.of(0.203375246, 0);
+TerrainVoxelDamage.carveTreadStroke(serverLevel, start, end, 0.60f, 1f / 16, targets, rut, tread);
+var next = tread.advance(start, end);
+```
+
+`pitch` 为节距（1/8～1 格），`phase` 为起点距板中心的有向距离（格）。两端截平，板间土脊高一个微体素。每条带单独保留 `next` 供后续段使用，原路折返用 `next.reversed()`。零长段无压纹。强滑移时可用连续浅槽抹平横纹。目标授权、轮廓和段长限制与普通浅槽一致。每段每区段只多 4 字节，见 [压纹几何与同步](docs/plan/已实现/地表履带板压纹一期计划.md)。
 
 ### 通用切面与自由空腔
 

@@ -5,6 +5,7 @@ import com.sun.management.ThreadMXBean;
 import io.github.sweetzonzi.voxel_carve.api.VoxelBlockProvider;
 import io.github.sweetzonzi.voxel_carve.api.VoxelCarveProfile;
 import io.github.sweetzonzi.voxel_carve.api.VoxelMath;
+import io.github.sweetzonzi.voxel_carve.api.VoxelTread;
 import io.github.sweetzonzi.voxel_carve.api.async.ThreadVoxelOverlay;
 import io.github.sweetzonzi.voxel_carve.client.VoxelDamageMeshBuilder;
 import io.github.sweetzonzi.voxel_carve.client.VoxelHeatOverlayRenderer;
@@ -128,7 +129,14 @@ class VoxelCarveBenchmarkTest {
         var rut = VoxelCarveProfile.rough(.75f, 0).withScorch(4f / 15).withImpactEffects(VoxelCarveProfile.ImpactEffects.NONE);
         bench("Surface stroke (STANDARD, roughness 0.75)", 10_000, 100_000, () ->
             blackhole += VoxelBitMath.countBits(VoxelCarveMath.computeSurfaceDelta(BlockPos.ZERO, fullSolid, null, stroke, rut)));
-
+        var start = new Vec3(0, 1, .5);
+        var end = new Vec3(1, 1, .5);
+        var band = VoxelCarveMath.surfaceStroke(start, end, .625f, .0625f);
+        var tread = VoxelCarveMath.surfaceStroke(start, end, .625f, .0625f, VoxelTread.of(.203375246, 0));
+        bench("Continuous band (1 m, 0.625 m x 1/16 m)", 10_000, 100_000, () ->
+            blackhole += VoxelBitMath.countBits(VoxelCarveMath.computeSurfaceDelta(BlockPos.ZERO, fullSolid, null, band, rut)));
+        bench("Tread stroke (1 m, 0.625 m x 1/16 m)", 10_000, 100_000, () ->
+            blackhole += VoxelBitMath.countBits(VoxelCarveMath.computeSurfaceDelta(BlockPos.ZERO, fullSolid, null, tread, rut)));
 
         // 1A. 射线切片遍历（无损快路径 vs 受损块）
         VoxelBlockProvider intactWall = new VoxelBlockProvider() {

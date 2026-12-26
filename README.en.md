@@ -100,7 +100,7 @@ VoxelCarveCollector.enqueueCone(serverLevel, entryPos, exitPos, 0.12f, 0.22f, ap
 
 ## Surface strokes and per-operation feedback (1.2.1)
 
-For local development, run `./gradlew publishToMavenLocal`, enable `mavenLocal()` in the consumer, and set both dependencies to `1.2.1`. Both peers must use network protocol 4.
+For local development, run `./gradlew publishToMavenLocal`, enable `mavenLocal()` in the consumer, and set both dependencies to `1.3.0`. Both peers must use network protocol 5.
 
 ```java
 var rut = VoxelCarveProfile.rough(0.75f, 0).withScorch(4f / 15)
@@ -109,6 +109,16 @@ TerrainVoxelDamage.carveSurfaceStroke(serverLevel, start, end, 0.35f, 0.125f, ta
 ```
 
 Call this on the server thread with endpoints at the same surface elevation. Supply a `Map<BlockPos, BlockState>` of authorized flat targets and their expected states. Each segment supports up to 8 blocks of travel, 2 blocks of full width, half a block of depth and 64 targets. Rim noise stays inside the specified envelope. Share a seed across segments. `ImpactEffects.NONE` suppresses impact sounds and debris independently of the surface, scorch and heat. The overload accepting only `ImpactEffects` uses `CLEAN` geometry.
+
+## Transverse tread imprints (1.3.0)
+
+```java
+var tread = VoxelTread.of(0.203375246, 0);
+TerrainVoxelDamage.carveTreadStroke(serverLevel, start, end, 0.60f, 1f / 16, targets, rut, tread);
+var next = tread.advance(start, end);
+```
+
+The pitch ranges from 1/8 to 1 block. The phase is the signed distance from the plate center in blocks. A tread stroke has square ends and leaves a one-voxel ridge between plates. Keep `next` per track for the following segment, or use `next.reversed()` to retrace the same path. Zero-length tread strokes do nothing. Use a continuous surface stroke to smear the ridges during a skid. The same authorization, profiles and segment limits apply. The pattern adds four bytes per segment per section.
 
 ## Surface styles and shared fields
 

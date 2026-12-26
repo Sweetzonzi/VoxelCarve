@@ -8,6 +8,7 @@ import io.github.sweetzonzi.voxel_carve.api.VoxelFieldCarve;
 import io.github.sweetzonzi.voxel_carve.api.VoxelFieldResult;
 import io.github.sweetzonzi.voxel_carve.api.VoxelCarveTags;
 import io.github.sweetzonzi.voxel_carve.api.VoxelSliceVisitor;
+import io.github.sweetzonzi.voxel_carve.api.VoxelTread;
 import io.github.sweetzonzi.voxel_carve.api.async.VoxelCarveOpMeta;
 import io.github.sweetzonzi.voxel_carve.api.async.VoxelDamageListener;
 import io.github.sweetzonzi.voxel_carve.network.SectionVoxelDamagePayload;
@@ -939,10 +940,27 @@ public final class LevelVoxelDamageManager {
      */
     public VoxelCarveResult carveSurfaceStroke(Vec3 start, Vec3 end, float width, float depth,
                                                Map<BlockPos, BlockState> targets, VoxelCarveProfile profile) {
+        return carveSurfaceStroke(start, end, width, depth, targets, profile, null);
+    }
+
+    /**
+     * Commit a continuous or periodic stroke, preserving the original endpoints in every section.
+     * @param start start point on the original surface
+     * @param end end point at the same height
+     * @param width full width in blocks
+     * @param depth maximum depth in blocks
+     * @param targets authorized positions and expected states
+     * @param profile sampling, appearance and feedback parameters
+     * @param tread optional transverse imprint
+     * @return aggregate damage including pruning
+     */
+    public VoxelCarveResult carveSurfaceStroke(Vec3 start, Vec3 end, float width, float depth,
+                                               Map<BlockPos, BlockState> targets, VoxelCarveProfile profile,
+                                               @Nullable VoxelTread tread) {
         VoxelDamageSettings.Snapshot settings = VoxelDamageSettings.current();
         if (!settings.enabled() || targets.isEmpty() || targets.size() > 64) return VoxelCarveResult.EMPTY;
         java.util.Objects.requireNonNull(profile, "profile");
-        var stroke = VoxelCarveMath.surfaceStroke(start, end, width, depth);
+        var stroke = VoxelCarveMath.surfaceStroke(start, end, width, depth, tread);
         if (stroke == null) return VoxelCarveResult.EMPTY;
 
         List<BlockPos> survivors = new ArrayList<>();

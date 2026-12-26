@@ -6,6 +6,7 @@ import io.github.sweetzonzi.voxel_carve.api.VoxelCarveProfile.ImpactEffects;
 import io.github.sweetzonzi.voxel_carve.core.VoxelCarveMath.Stroke;
 import io.github.sweetzonzi.voxel_carve.api.VoxelFieldCarve;
 import io.github.sweetzonzi.voxel_carve.api.VoxelSurfaceStyle;
+import io.github.sweetzonzi.voxel_carve.api.VoxelTread;
 import io.github.sweetzonzi.voxel_carve.core.VoxelBitMath;
 import io.github.sweetzonzi.voxel_carve.core.VoxelPruneSupport;
 import net.minecraft.core.BlockPos;
@@ -383,6 +384,7 @@ public record SectionVoxelOpsPayload(
     private static final int KIND_FIELD = 4;
     private static final int KIND_SURFACE_MARK = 5;
     private static final int KIND_STROKE = 6;
+    private static final int KIND_TREAD = 7;
     private static final int QUIET = 0x80;
     // Strokes have at most 64 targets. The high bit of their single count byte selects
     // a full profile when the compact width word cannot represent it exactly.
@@ -411,6 +413,10 @@ public record SectionVoxelOpsPayload(
         buf.writeShort(s.width() | packed);
         buf.writeByte(s.depth());
         buf.writeByte(op.localIndices.length | (compact ? 0 : STROKE_EXTENDED));
+        if (s.tread() != null) {
+            buf.writeShort(s.tread().pitch() - 1);
+            buf.writeShort(s.tread().phase());
+        }
         if (!compact) {
             buf.writeFloat(op.roughness);
             buf.writeInt(op.seed);
@@ -420,13 +426,15 @@ public record SectionVoxelOpsPayload(
     }
 
     private static Op.SurfaceStroke readStroke(FriendlyByteBuf buf, SectionPos section,
-                                               VoxelSurfaceStyle surface, ImpactEffects effects) {
+                                               VoxelSurfaceStyle surface, ImpactEffects effects, boolean patterned) {
         long x = section.minBlockX() * 256L, z = section.minBlockZ() * 256L;
         long ax = x + buf.readShort(), az = z + buf.readShort(), bx = x + buf.readShort(), bz = z + buf.readShort();
         int top = section.minBlockY() * 16 + buf.readUnsignedByte() + 1;
         int packed = buf.readUnsignedShort();
-        Stroke s = new Stroke(ax, az, bx, bz, top, packed & STROKE_WIDTH_MASK, buf.readUnsignedByte());
+        int depth = buf.readUnsignedByte();
         int count = buf.readUnsignedByte();
+        VoxelTread tread = patterned ? new VoxelTread(buf.readUnsignedShort() + 1, buf.readUnsignedShort()) : null;
+        Stroke s = new Stroke(ax, az, bx, bz, top, packed & STROKE_WIDTH_MASK, depth, tread);
         int n = count & ~STROKE_EXTENDED;
         if (!s.valid() || n < 1 || n > 64) throw new IllegalArgumentException("Invalid surface stroke");
         float roughness = ((packed >>> 10) & 3) * .25f;
@@ -629,7 +637,7 @@ public record SectionVoxelOpsPayload(
                     buf.writeVarInt(c.localIndices.length);
                     for (int i = 0; i < c.localIndices.length; i++) writeTarget(buf, c, i);
                 } else if (op instanceof Op.SurfaceStroke stroke) {
-                    buf.writeByte(header(KIND_STROKE, stroke));
+                    buf.writeByte(header(stroke.stroke.tread() == null ? KIND_STROKE : KIND_TREAD, stroke));
                     writeStroke(buf, payload.sectionPos, stroke);
                 } else if (op instanceof Op.FieldCarve f) {
                     buf.writeByte(header(KIND_FIELD, f));
@@ -669,7 +677,8 @@ public record SectionVoxelOpsPayload(
                     throw new IllegalArgumentException("Unexpected flags on voxel op " + kind);
                 }
                 switch (kind) {
-                    case KIND_STROKE -> ops.add(readStroke(buf, SectionPos.of(sx, sy, sz), surface, effects));
+                    case KIND_STROKE, KIND_TREAD -> ops.add(readStroke(buf, SectionPos.of(sx, sy, sz),
+                        surface, effects, kind == KIND_TREAD));
                     case KIND_FIELD -> ops.add(readField(buf, SectionPos.of(sx, sy, sz), surface, effects));
                     case KIND_CLEAR -> {
                         int n = count(buf);
