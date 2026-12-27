@@ -112,10 +112,10 @@ public final class VoxelCarveGameTest {
     @GameTest(template = TEMPLATE, batch = BATCH, timeoutTicks = 120)
     public static void patchRespectsSurfaceProfileAndAuthorizedTargets(GameTestHelper helper) {
         ServerLevel level = helper.getLevel();
-        clearArea(helper);
         var dirt = Blocks.DIRT.defaultBlockState();
         var manager = LevelVoxelDamageManager.get(level);
         for (var style : VoxelSurfaceStyle.values()) {
+            clearArea(helper);
             BlockPos pos = helper.absolutePos(new BlockPos(1, 2, 1 + style.id()));
             for (int i = 0; i < 3; i++) {
                 level.setBlockAndUpdate(pos.east(i).below(), Blocks.STONE.defaultBlockState());
@@ -128,9 +128,17 @@ public final class VoxelCarveGameTest {
             var targets = java.util.Map.of(pos, dirt, pos.east(2), Blocks.GRASS_BLOCK.defaultBlockState());
             var result = TerrainVoxelDamage.carveSurfacePatch(level, points, .125f, targets, profile);
             var expected = SurfacePatch.of(points, .125f).delta(pos, VoxelMath.FULL_BLOCK_MASK, null, profile);
+            // 世界噪声可在外沿留下只受下方支撑的孤立顶格。按本台面东侧和底部的完整邻块计算修剪。
+            var prune = VoxelMath.computeFloatingPruneDelta(VoxelMath.FULL_BLOCK_MASK, expected,
+                dir -> dir == 1 || dir == 2 ? VoxelMath.FULL_BLOCK_MASK : null);
+            if (prune != null) for (int i = 0; i < expected.length; i++) expected[i] |= prune[i];
             var damage = manager.getDamage(pos);
-            helper.assertTrue(result.affectedBlocks() == 1 && damage != null && damage.scorchLevel == 9
-                && java.util.Arrays.equals(expected, damage.carvedMask), "Patch profile lost " + style);
+            helper.assertTrue(result.affectedBlocks() == 1 && damage != null,
+                "Missing patch at " + pos + " for " + style + ": " + result);
+            helper.assertTrue(damage.scorchLevel == 9, "Patch scorch " + damage.scorchLevel + " for " + style);
+            helper.assertTrue(java.util.Arrays.equals(expected, damage.carvedMask)
+                && java.util.Arrays.stream(expected).map(Long::bitCount).sum() == result.newlyCarvedVoxels(),
+                "Patch mask or carved count mismatch at " + pos + " for " + style);
             helper.assertTrue(!manager.hasDamage(pos.east()) && !manager.hasDamage(pos.east(2)), "Unauthorized patch");
             helper.assertTrue(!TerrainVoxelDamage.carveSurfacePatch(level, points.reversed(), .125f, targets, profile)
                 .hasCarved(), "Retracing a patch must not deepen it");
