@@ -33,6 +33,8 @@ public final class VoxelSolidMaskCache {
         public final long[] mask;
         public final int solidCount;
         public final boolean isFullCube;
+        /** XZ 全覆盖、从底部连续实心的平顶高度，单位 1/16 格。其他形状为 0。 */
+        public final int flatTop16;
         /**
          * 原始 8-bit 半格掩码，位序为 {@code (sy << 2) | (sz << 1) | sx}。
          * {@code 0} 表示空碰撞或非半格对齐的复杂方块（栅栏/玻璃板/地毯等），这类方块不参与 2×2×2 半格碰撞变形。
@@ -45,6 +47,7 @@ public final class VoxelSolidMaskCache {
             this.mask = mask;
             this.solidCount = solidCount;
             this.isFullCube = isFullCube;
+            this.flatTop16 = isFullCube ? 16 : flatHeight(mask, solidCount);
             this.origHalfMask = origHalfMask;
             this.origOctantCounts = origOctantCounts;
         }
@@ -107,6 +110,18 @@ public final class VoxelSolidMaskCache {
             ? VoxelHalfCollision.countOctants(mask)
             : EMPTY_OCTANT_COUNTS;
         return new Entry(mask, VoxelBitMath.countBits(mask), false, origHalfMask, octCounts);
+    }
+
+    private static int flatHeight(long[] mask, int count) {
+        if (count == 0 || (count & 255) != 0) return 0;
+        int layers = count >>> 8;
+        // Each word holds four 16-bit X rows at consecutive heights.
+        for (int i = 0; i < mask.length; i++) {
+            int rows = layers - (i & 3) * 4;
+            long expected = rows >= 4 ? -1L : rows <= 0 ? 0L : (1L << (rows * 16)) - 1;
+            if (mask[i] != expected) return 0;
+        }
+        return layers;
     }
 
     private static int computeHalfVoxelMask(List<AABB> aabbs) {

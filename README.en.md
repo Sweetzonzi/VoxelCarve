@@ -75,9 +75,9 @@ repositories {
 }
 
 dependencies {
-    modImplementation 'io.github.sweetzonzi:voxel_carve-1.20.1-forge:1.1.2'
+    modImplementation 'io.github.sweetzonzi:voxel_carve-1.20.1-forge:1.4.0'
     // Optional: bundle via Forge Jar-in-Jar (keeps independent JAR boundary for LGPL-3.0 compliance)
-    jarJar 'io.github.sweetzonzi:voxel_carve-1.20.1-forge:1.1.2'
+    jarJar 'io.github.sweetzonzi:voxel_carve-1.20.1-forge:1.4.0'
 }
 ```
 
@@ -98,9 +98,43 @@ TerrainVoxelDamage.carveCone(serverLevel, entryPos, exitPos, 0.12f, 0.22f, apfsd
 VoxelCarveCollector.enqueueCone(serverLevel, entryPos, exitPos, 0.12f, 0.22f, apfsds);
 ```
 
-## Surface styles and shared fields in 1.1.0
+VoxelCarve 1.4.0 uses network protocol 6 for surface patches. Both the client and the server must use protocol 6.
 
-Network protocol version is `2`. All six geometry entry points accept `VoxelCarveProfile` with `VoxelSurfaceStyle` (`STANDARD`, `CHIPPED`, `BLOCKY`) plus shared-corner `VoxelFieldCarve`:
+## Surface strokes and per-operation feedback
+
+```java
+var rut = VoxelCarveProfile.rough(0.75f, 0).withScorch(4f / 15)
+    .withImpactEffects(VoxelCarveProfile.ImpactEffects.NONE);
+TerrainVoxelDamage.carveSurfaceStroke(serverLevel, start, end, 0.35f, 0.125f, targets, rut);
+```
+
+Call this on the server thread with endpoints at the same surface elevation. Supply a `Map<BlockPos, BlockState>` of authorized flat targets and their expected states. Each segment supports up to 8 blocks of travel, 2 blocks of full width, half a block of depth and 64 targets. Rim noise stays inside the specified envelope. Share a seed across segments. `ImpactEffects.NONE` suppresses impact sounds and debris independently of the surface, scorch and heat. The overload accepting only `ImpactEffects` uses `CLEAN` geometry.
+
+## Convex surface patches (1.4.0)
+
+```java
+var outline = List.of(a, b, c, d);
+TerrainVoxelDamage.carveSurfacePatch(serverLevel, outline, 1f / 16, targets,
+    rut.withSurface(VoxelSurfaceStyle.CHIPPED));
+```
+
+Supply 3–64 world-space `Vec3` vertices in either winding, without repeating the first point. Use a common Y aligned to 1/16 block. The polygon must be strictly convex after XZ quantization to 1/256 block and span at most 8 blocks per axis. For a sweep, take the convex hull of two consecutive footprints of the same convex child. Submit separate supports, elevations and disconnected contact intervals independently.
+
+Call on the server thread with the same target map and depth limits as a surface stroke. Depth is absolute from the intact top. Edge noise stays inside the outline. The API accepts a full `VoxelCarveProfile` or just `ImpactEffects` for a clean cut. Invalid outlines return an empty result.
+
+## Transverse tread imprints
+
+```java
+var tread = VoxelTread.of(0.203375246, 0);
+TerrainVoxelDamage.carveTreadStroke(serverLevel, start, end, 0.60f, 1f / 16, targets, rut, tread);
+var next = tread.advance(start, end);
+```
+
+The pitch ranges from 1/8 to 1 block. The phase is the signed distance from the plate center in blocks. A tread stroke has square ends and leaves a one-voxel ridge between plates. Keep `next` per track for the following segment, or use `next.reversed()` to retrace the same path. Zero-length tread strokes do nothing. Use a continuous surface stroke to smear the ridges during a skid. The same authorization, profiles and segment limits apply. The pattern adds four bytes per segment per section.
+
+## Surface styles and shared fields
+
+Spheres, per-block spheres, cylinders, cones, surface strokes, surface patches and fields all accept `VoxelCarveProfile`. The default surface is `STANDARD`. The `CLEAN` preset uses `STANDARD` with zero roughness, seed, scorch and heat, plus default impact feedback.
 
 ```java
 var profile = VoxelCarveProfile.blast(0.55f, seed).withSurface(VoxelSurfaceStyle.BLOCKY);

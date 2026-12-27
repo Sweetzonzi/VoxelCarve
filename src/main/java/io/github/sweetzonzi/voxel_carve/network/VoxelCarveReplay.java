@@ -32,6 +32,17 @@ public final class VoxelCarveReplay {
             effectCenter = start.lerp(end, 0.5);
             fieldFeatureRadius = Math.max(cone.startRadius(), cone.endRadius());
             fieldRadialExtent = (float) Math.min(31.5, 0.5 * start.distanceTo(end) + fieldFeatureRadius);
+        } else if (op instanceof Op.SurfaceStroke stroke) {
+            var s = stroke.stroke();
+            start = new Vec3(s.ax() / 256.0, s.top16() / 16.0, s.az() / 256.0);
+            end = new Vec3(s.bx() / 256.0, s.top16() / 16.0, s.bz() / 256.0);
+            effectCenter = start.lerp(end, 0.5);
+            fieldFeatureRadius = s.width() / 512f;
+            fieldRadialExtent = (float) (0.5 * start.distanceTo(end) + fieldFeatureRadius);
+        } else if (op instanceof Op.PatchCarve p) {
+            start = end = effectCenter = p.patch().center();
+            fieldFeatureRadius = p.patch().radius();
+            fieldRadialExtent = p.patch().extent();
         } else if (op instanceof Op.PerBlockSphere sphere) {
             start = end = new Vec3(sphere.originX(), sphere.originY(), sphere.originZ());
             effectCenter = start;
@@ -135,6 +146,10 @@ public final class VoxelCarveReplay {
         } else if (op instanceof Op.ConeCarve c) {
             raw = VoxelCarveMath.computeConeDelta(pos, solid, prior, null,
                 start, end, c.startRadius(), c.endRadius(), profile);
+        } else if (op instanceof Op.SurfaceStroke s) {
+            raw = VoxelCarveMath.computeSurfaceDelta(pos, solid, prior, s.stroke(), profile);
+        } else if (op instanceof Op.PatchCarve p) {
+            raw = p.patch().delta(pos, solid, prior, profile);
         } else {
             Op.FieldCarve f = (Op.FieldCarve) op;
             raw = VoxelCarveMath.computeFieldDelta(pos, solid, prior, null, f.field(), profile);

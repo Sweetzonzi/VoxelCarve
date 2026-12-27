@@ -1,6 +1,7 @@
 package io.github.sweetzonzi.voxel_carve.api;
 
 import io.github.sweetzonzi.voxel_carve.core.LevelVoxelDamageManager;
+import io.github.sweetzonzi.voxel_carve.core.SurfacePatch;
 import io.github.sweetzonzi.voxel_carve.core.VoxelBitMath;
 import io.github.sweetzonzi.voxel_carve.core.VoxelSliceWalker;
 import io.github.sweetzonzi.voxel_carve.core.VoxelSolidMaskCache;
@@ -12,6 +13,7 @@ import net.minecraft.world.phys.Vec3;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -26,7 +28,8 @@ import java.util.Map;
  *     <li>只读查询（{@link #hasDamage}、{@link #getRemainingSolidRatio}、{@link #walkSolidSlices}）
  *         支持服务端或客户端，但必须在对应 {@link Level} 所属的<b>主线程</b>调用；</li>
  *     <li>写入挖掘方法（{@link #carveSphere}、{@link #carveSphereInBlock}、{@link #carveSpherePerBlock}、
- *         {@link #carveTunnel}、{@link #carveCone}、{@link #clearBlock}）<b>仅限服务端主线程</b>调用。</li>
+ *         {@link #carveTunnel}、{@link #carveCone}、{@link #carveSurfaceStroke}、{@link #carveSurfacePatch}、
+ *         {@link #carveTreadStroke}、{@link #clearBlock}）<b>仅限服务端主线程</b>调用。</li>
  * </ul>
  * <p>
  * 跨线程调用方（如独立物理引擎线程、异步投射物/爆炸求解线程）请改用
@@ -294,6 +297,106 @@ public final class TerrainVoxelDamage {
         @NotNull VoxelCarveProfile profile
     ) {
         return LevelVoxelDamageManager.get(level).carveCone(start, end, startRadius, endRadius, profile);
+    }
+
+    /**
+     * 使用平整、无焦黑和余热的浅槽，只指定命中反馈。仅限服务端主线程。
+     * @param level 服务端世界
+     * @param start 起点世界坐标，顶高对齐 1/16 格
+     * @param end 终点世界坐标，段长至多 8 格
+     * @param width 全宽，单位为格，范围 (0, 2]
+     * @param depth 深度，单位为格，范围 (0, 0.5]
+     * @param targets 允许切削的坐标与预期方块状态，至多 64 项。状态失配的方块跳过
+     * @param impactEffects 本条指令的雕刻命中声与碎屑选项
+     * @return 实际变化统计，几何无效或超限返回空结果
+     */
+    public static @NotNull VoxelCarveResult carveSurfaceStroke(
+        @NotNull ServerLevel level, @NotNull Vec3 start, @NotNull Vec3 end, float width, float depth,
+        @NotNull Map<BlockPos, BlockState> targets, @NotNull VoxelCarveProfile.ImpactEffects impactEffects
+    ) {
+        return carveSurfaceStroke(level, start, end, width, depth, targets,
+            VoxelCarveProfile.CLEAN.withImpactEffects(impactEffects));
+    }
+
+    /**
+     * 沿同高平顶扫出下半椭圆浅槽。仅限服务端主线程。调用方负责授权、表面外露检查与跨高差分段。
+     * 两端重合可挖点坑。切面在指定宽深内按世界坐标采样，同种子共线分段可接续，重复盖印不加深。
+     * @param level 服务端世界
+     * @param start 起点世界坐标，顶高对齐 1/16 格
+     * @param end 终点世界坐标，段长至多 8 格
+     * @param width 全宽上限，单位为格，范围 (0, 2]
+     * @param depth 相对未受损顶面的下切深度，单位为格，范围 (0, 0.5]
+     * @param targets 允许切削的坐标与预期方块状态，至多 64 项。状态失配的方块跳过
+     * @param profile 切面、粗糙度、种子、焦黑、余热和命中反馈
+     * @return 实际变化统计，几何无效或超限返回空结果
+     */
+    public static @NotNull VoxelCarveResult carveSurfaceStroke(
+        @NotNull ServerLevel level, @NotNull Vec3 start, @NotNull Vec3 end, float width, float depth,
+        @NotNull Map<BlockPos, BlockState> targets, @NotNull VoxelCarveProfile profile
+    ) {
+        if (!level.getServer().isSameThread()) throw new IllegalStateException("Surface carving needs the server thread");
+        return LevelVoxelDamageManager.get(level).carveSurfaceStroke(start, end, width, depth, targets, profile);
+    }
+
+    /**
+     * 在同高平顶按凸轮廓切出等深刮面，使用平整无焦黑、无余热的切面。仅限服务端主线程。
+     * @param level 服务端世界
+     * @param vertices 世界轮廓，3 至 64 个同高顶点，按周向排列，不重复首点
+     * @param depth 相对未损顶面的绝对深度，单位格，范围 (0, 0.5]
+     * @param targets 已授权位置与预期状态，至多 64 项
+     * @param impactEffects 本次命中声与碎屑选项
+     * @return 实际变化统计，无效或超限时返回空结果
+     */
+    public static @NotNull VoxelCarveResult carveSurfacePatch(
+        @NotNull ServerLevel level, @NotNull List<Vec3> vertices, float depth,
+        @NotNull Map<BlockPos, BlockState> targets, @NotNull VoxelCarveProfile.ImpactEffects impactEffects
+    ) {
+        return carveSurfacePatch(level, vertices, depth, targets, VoxelCarveProfile.CLEAN.withImpactEffects(impactEffects));
+    }
+
+    /**
+     * 在同高平顶切出凸多边形刮面。仅限服务端主线程。调用方负责授权、外露检查和按高差分段。
+     * 相邻位姿可取同一凸子形状两次投影的凸包。切面只向外轮廓内侧扰动，重复盖印不叠加深度。
+     * @param level 服务端世界
+     * @param vertices 顺时针或逆时针的 3 至 64 个世界顶点，不重复首点。Y 同高并对齐 1/16 格，
+     *                 XZ 量化到 1/256 格后须严格凸，各轴跨度均不超过 8 格
+     * @param depth 相对未损顶面的绝对深度，单位格，范围 (0, 0.5]
+     * @param targets 已授权位置与预期状态，至多 64 项，状态失配的方块跳过
+     * @param profile 切面、粗糙度、种子、焦黑、余热和命中反馈
+     * @return 实际变化统计，几何无效、超限或无增量时返回空结果
+     */
+    public static @NotNull VoxelCarveResult carveSurfacePatch(
+        @NotNull ServerLevel level, @NotNull List<Vec3> vertices, float depth,
+        @NotNull Map<BlockPos, BlockState> targets, @NotNull VoxelCarveProfile profile
+    ) {
+        if (!level.getServer().isSameThread()) throw new IllegalStateException("Surface carving needs the server thread");
+        var patch = SurfacePatch.of(vertices, depth);
+        if (patch == null) return VoxelCarveResult.EMPTY;
+        return LevelVoxelDamageManager.get(level).carveSurface(patch, targets, profile);
+    }
+
+    /**
+     * 在同高平顶压出与行进方向垂直的周期性板纹。仅限服务端主线程。
+     * 两端截平，板间土脊较板底高一个微体素。调用方负责地表授权、外露检查和按高差分段。
+     * 连续轨迹用 {@link VoxelTread#advance(Vec3, Vec3)} 从本段起点推进到终点。
+     *
+     * @param level 服务端世界
+     * @param start 起点世界坐标，顶高对齐 1/16 格
+     * @param end 终点世界坐标，同高且量化后段长在 (0, 8] 格内
+     * @param width 全宽上限，单位格，范围 (0, 2]
+     * @param depth 板下相对未损顶面的最大深度，单位格，范围 (0, 0.5]
+     * @param targets 允许切削的坐标与预期方块状态，至多 64 项，跳过状态失配的块
+     * @param profile 切面、粗糙度、种子、焦黑、余热和命中反馈
+     * @param tread 节距与起点相位
+     * @return 实际变化统计，无有效增量、几何无效或超限时返回空结果
+     */
+    public static @NotNull VoxelCarveResult carveTreadStroke(
+        @NotNull ServerLevel level, @NotNull Vec3 start, @NotNull Vec3 end, float width, float depth,
+        @NotNull Map<BlockPos, BlockState> targets, @NotNull VoxelCarveProfile profile, @NotNull VoxelTread tread
+    ) {
+        if (!level.getServer().isSameThread()) throw new IllegalStateException("Surface carving needs the server thread");
+        return LevelVoxelDamageManager.get(level).carveSurfaceStroke(start, end, width, depth, targets, profile,
+            java.util.Objects.requireNonNull(tread, "tread"));
     }
 
     /**

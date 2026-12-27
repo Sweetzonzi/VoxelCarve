@@ -26,6 +26,7 @@ import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.SoundType;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.phys.Vec3;
 import net.minecraftforge.event.TickEvent;
 import net.minecraftforge.event.level.ChunkEvent;
@@ -71,6 +72,7 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
         public final int effectiveHalfMask;
         /** 静态焦黑烟熏等级（范围 {@code 0..15}）。 */
         public final int scorchLevel;
+        private volatile long @Nullable [] mudModelHoles;
 
         /**
          * 构造不可变的客户端方块损伤快照。
@@ -85,6 +87,33 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
             this.version = version;
             this.effectiveHalfMask = effectiveHalfMask;
             this.scorchLevel = scorchLevel;
+        }
+
+        /**
+         * 原版泥巴的碰撞顶高为 14/16，模型顶高为 16/16。仅在烘焙网格时把孔洞投影到模型高度。
+         * 顶部与底部各四层保持逐层对应，两个额外的模型层在中段均匀分配。
+         * 按不可变损伤快照缓存投影，区段重建和相邻面可共享。回放、碰撞及恢复只读 holes。
+         *
+         * @param state 网格所属的方块状态
+         * @return 只读模型孔洞，普通方块返回原始孔洞
+         */
+        long[] modelHoles(BlockState state) {
+            if (!state.is(Blocks.MUD)) return holes;
+            long[] cached = mudModelHoles;
+            if (cached != null) return cached;
+            long[] projected = new long[VoxelBitMath.WORD_COUNT];
+            for (int y = 0; y < 16; y++) {
+                int sourceY = y < 5 ? y : y < 11 ? y - 1 : y - 2;
+                for (int z = 0; z < 16; z++) {
+                    // 每个 long 容纳同一 Z 下四个高度的 X 行。
+                    int src = VoxelBitMath.index(0, sourceY, z);
+                    int dst = VoxelBitMath.index(0, y, z);
+                    long row = (holes[src >>> 6] >>> (src & 63)) & 0xffffL;
+                    projected[dst >>> 6] |= row << (dst & 63);
+                }
+            }
+            mudModelHoles = projected;
+            return projected;
         }
     }
 
@@ -454,6 +483,7 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
                 float[] heatRadii = emitHeat ? new float[n] : null;
                 float[] heatRadialExtents = emitHeat ? new float[n] : null;
                 int heatCount = 0;
+                boolean impact = s.impactEffects() == VoxelCarveProfile.ImpactEffects.DEFAULT;
                 int batchCarved = 0, bestCarved = 0;
                 BlockState bestState = null;
                 double bestX = 0, bestY = 0, bestZ = 0;
@@ -473,7 +503,7 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
                     ClientBlockDamage existing = curSec != null ? curSec.get(localIdx) : null;
                     long[] delta = replay.delta(i, mutablePos, solidEntry.mask, existing != null ? existing.holes : null);
                     if (delta == null) continue;
-                    int newlyCarved = VoxelBitMath.countBits(delta);
+                    int newlyCarved = impact ? VoxelBitMath.countBits(delta) : 0;
                     int blockScorch = replay.scorchLevelFor(mutablePos);
                     applyClientDelta(secLong, localIdx, mutablePos, solidEntry, existing, delta, halfThreshold, blockScorch);
                     if (heatLocalIndices != null) {
@@ -829,7 +859,7 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
     /**
      * 每客户端 tick 末尾：重置粒子预算、驱动红热余温烟雾衰减，并按配置间隔节流冲刷待重烘焙 Section。
      * <p>
-     * <b>调用线程：</b>客户端主线程（NeoForge 事件总线）。
+     * <b>调用线程：</b>客户端主线程（Forge 事件总线）。
      *
      * @param event 客户端 tick 结束事件
      */

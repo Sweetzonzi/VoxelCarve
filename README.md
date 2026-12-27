@@ -27,7 +27,7 @@
 
 ![不同口径与破坏风格对比](docs/media/caliber_comparison.png)
 
-### 四种表面切面风格实拍对比（`CLEAN / STANDARD / CHIPPED / BLOCKY`）
+### 平滑基准与三种切面实拍对比（`CLEAN / STANDARD / CHIPPED / BLOCKY`）
 
 | 球形坑（`carveSphere`，r = 2.12，seed = 42） | 自由双腔（`VoxelFieldCarve.fromCorners`，seed = 42） |
 | :---: | :---: |
@@ -77,11 +77,13 @@ repositories {
 }
 
 dependencies {
-    modImplementation 'io.github.sweetzonzi:voxel_carve-1.20.1-forge:1.1.2'
+    modImplementation 'io.github.sweetzonzi:voxel_carve-1.20.1-forge:1.4.0'
     // 可选：通过 Forge Jar-in-Jar 随模组打包（保持独立子 JAR 边界即可满足 LGPL-3.0 要求）
-    jarJar 'io.github.sweetzonzi:voxel_carve-1.20.1-forge:1.1.2'
+    jarJar 'io.github.sweetzonzi:voxel_carve-1.20.1-forge:1.4.0'
 }
 ```
+
+VoxelCarve 1.4.0 的地表刮面使用网络协议 6，客户端与服务端都需要使用协议 6 的构建。
 
 ## 快速上手
 
@@ -102,9 +104,41 @@ TerrainVoxelDamage.carveCone(serverLevel, entryPos, exitPos, 0.12f, 0.22f, apfsd
 TerrainVoxelDamage.carveSpherePerBlock(serverLevel, blastCenter, perBlockRadii, VoxelCarveProfile.blast(0.65f, seed));
 ```
 
-### 1.1.0 通用切面与自由空腔
+### 地表浅槽与静默反馈
 
-球、单块球、逐块球、直孔、变径孔和自由空腔都接收同一个 `VoxelCarveProfile`（旧调用默认 `STANDARD`），协议版本为 `2`。
+```java
+var rut = VoxelCarveProfile.rough(0.75f, 0).withScorch(4f / 15)
+    .withImpactEffects(VoxelCarveProfile.ImpactEffects.NONE);
+TerrainVoxelDamage.carveSurfaceStroke(serverLevel, start, end, 0.35f, 0.125f, targets, rut);
+```
+
+在服务端主线程传入同高顶面端点与 `Map<BlockPos, BlockState> targets`。调用方只列出允许切削的平顶地块及其预期状态。全宽上限 2 格，深度上限半格，每段长至多 8 格，目标至多 64 块。切面只在宽深范围内扰动，分段共用种子。`ImpactEffects.NONE` 仅关闭该次雕刻的命中声与碎屑。只传 `ImpactEffects` 的重载使用 `CLEAN` 轮廓。
+
+### 凸多边形刮面（1.4.0）
+
+```java
+var outline = List.of(a, b, c, d);
+TerrainVoxelDamage.carveSurfacePatch(serverLevel, outline, 1f / 16, targets,
+    rut.withSurface(VoxelSurfaceStyle.CHIPPED));
+```
+
+按顺时针或逆时针传入 3～64 个同高的世界坐标 `Vec3`，首点只写一次。Y 对齐 1/16 格，XZ 按 1/256 格量化后须严格凸，每轴跨度最多 8 格。调用方可对同一个凸子形状的相邻两次投影求凸包。不同支脚、不同高度和离地前后的轮廓分别提交。
+
+服务端主线程使用与浅槽相同的授权表和深度上限。深度从未损顶面向下量取，重复盖印不加深。切面按世界格网采样，仅在轮廓内侧扰动。支持完整的 `VoxelCarveProfile` 或仅指定 `ImpactEffects` 的平整切面重载。无效轮廓返回空结果。
+
+### 履带板压纹
+
+```java
+var tread = VoxelTread.of(0.203375246, 0);
+TerrainVoxelDamage.carveTreadStroke(serverLevel, start, end, 0.60f, 1f / 16, targets, rut, tread);
+var next = tread.advance(start, end);
+```
+
+`pitch` 为节距（1/8～1 格），`phase` 为起点距板中心的有向距离（格）。两端截平，板间土脊高一个微体素。每条带单独保留 `next` 供后续段使用，原路折返用 `next.reversed()`。零长段无压纹。强滑移时可用连续浅槽抹平横纹。目标授权、轮廓和段长限制与普通浅槽一致。每段每区段只多 4 字节，见 [压纹几何与同步](docs/plan/已实现/地表履带板压纹一期计划.md)。
+
+### 通用切面与自由空腔
+
+球、单块球、逐块球、直孔、变径孔、地表浅槽、刮面和自由空腔都接收 `VoxelCarveProfile`。默认切面为 `STANDARD`。`CLEAN` 是粗糙度、种子、焦黑和余热均为零的 `STANDARD` 预设，使用默认命中反馈。焦黑和余热分别占用 `styleByte` 的高、低四位。
 
 | 想要的效果 | 轮廓 |
 | --- | --- |
