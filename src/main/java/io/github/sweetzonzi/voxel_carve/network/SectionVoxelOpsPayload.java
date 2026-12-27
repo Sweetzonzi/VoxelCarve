@@ -3,11 +3,13 @@ package io.github.sweetzonzi.voxel_carve.network;
 import io.github.sweetzonzi.voxel_carve.VoxelCarve;
 import io.github.sweetzonzi.voxel_carve.api.VoxelCarveProfile;
 import io.github.sweetzonzi.voxel_carve.api.VoxelCarveProfile.ImpactEffects;
-import io.github.sweetzonzi.voxel_carve.core.VoxelCarveMath.Stroke;
 import io.github.sweetzonzi.voxel_carve.api.VoxelFieldCarve;
 import io.github.sweetzonzi.voxel_carve.api.VoxelSurfaceStyle;
 import io.github.sweetzonzi.voxel_carve.api.VoxelTread;
+import io.github.sweetzonzi.voxel_carve.core.SurfacePatch;
 import io.github.sweetzonzi.voxel_carve.core.VoxelBitMath;
+import io.github.sweetzonzi.voxel_carve.core.VoxelCarveMath.Stroke;
+import io.github.sweetzonzi.voxel_carve.core.VoxelCarveMath.Surface;
 import io.github.sweetzonzi.voxel_carve.core.VoxelPruneSupport;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.SectionPos;
@@ -48,7 +50,7 @@ public record SectionVoxelOpsPayload(
     public sealed interface Op permits Op.ClearBlocks, Op.Carve, Op.RecoverGrow, Op.SurfaceMark {
 
         /** 共用的离散几何与修剪输入。 */
-        sealed interface Carve extends Op permits PerBlockSphere, ConeCarve, FieldCarve, SurfaceStroke {
+        sealed interface Carve extends Op permits PerBlockSphere, ConeCarve, FieldCarve, SurfaceStroke, PatchCarve {
             /** 区段局部索引。
              * @return 区段局部索引
              */
@@ -103,6 +105,32 @@ public record SectionVoxelOpsPayload(
             public FieldCarve(VoxelFieldCarve field, float roughness, int seed, short[] localIndices,
                               byte styleByte, VoxelSurfaceStyle surface, VoxelPruneSupport[] supports) {
                 this(field, roughness, seed, localIndices, styleByte, surface, ImpactEffects.DEFAULT, supports);
+            }
+        }
+
+        /**
+         * 区段内幸存方块共用一份凸多边形刮面。
+         * @param patch 定点外轮廓与深度
+         * @param roughness 边缘扰动强度
+         * @param seed 世界空间种子
+         * @param localIndices 有序区段局部索引
+         * @param styleByte 打包的焦黑与余热
+         * @param surface 几何切面
+         * @param impactEffects 命中反馈
+         * @param supports 与目标一一对应的修剪信息
+         */
+        record PatchCarve(SurfacePatch patch, float roughness, int seed, short[] localIndices, byte styleByte,
+                          VoxelSurfaceStyle surface, ImpactEffects impactEffects, VoxelPruneSupport[] supports) implements Carve {
+            /**
+             * 从服务端采样参数生成同步指令。
+             * @param patch 已验证轮廓
+             * @param localIndices 有序区段局部索引
+             * @param profile 采样与表现参数
+             * @param supports 修剪支撑输入
+             */
+            public PatchCarve(SurfacePatch patch, short[] localIndices, VoxelCarveProfile profile, VoxelPruneSupport[] supports) {
+                this(patch, profile.roughness(), profile.seed(), localIndices, profile.packStyleByte(),
+                    profile.surface(), profile.impactEffects(), supports);
             }
         }
 
@@ -360,6 +388,7 @@ public record SectionVoxelOpsPayload(
                 case Op.Carve c -> {
                     int estimate = 80 + 4 * c.localIndices().length;
                     if (c instanceof Op.FieldCarve) estimate += Math.min(4913, 8 * c.localIndices().length);
+                    if (c instanceof Op.PatchCarve p) estimate += 4 * p.patch.points().size();
                     for (VoxelPruneSupport support : c.supports()) {
                         if (support != null) estimate += 2 + support.faces().length * 8;
                     }
@@ -385,6 +414,7 @@ public record SectionVoxelOpsPayload(
     private static final int KIND_SURFACE_MARK = 5;
     private static final int KIND_STROKE = 6;
     private static final int KIND_TREAD = 7;
+    private static final int KIND_PATCH = 8;
     private static final int QUIET = 0x80;
     // Strokes have at most 64 targets. The high bit of their single count byte selects
     // a full profile when the compact width word cannot represent it exactly.
@@ -447,16 +477,62 @@ public record SectionVoxelOpsPayload(
             seed = buf.readInt();
             styleByte = buf.readByte();
         }
-        short[] ids = new short[n];
         VoxelPruneSupport[] supports = new VoxelPruneSupport[n];
-        for (int i = 0; i < n; i++) {
+        short[] ids = readSurfaceTargets(buf, section, s, supports);
+        return new Op.SurfaceStroke(s, roughness, seed, ids, styleByte, surface, effects, supports);
+    }
+
+    private static void writePatch(FriendlyByteBuf buf, SectionPos section, Op.PatchCarve op) {
+        SurfacePatch patch = op.patch;
+        buf.writeByte(patch.points().size());
+        for (var point : patch.points()) {
+            buf.writeShort((int) (point.x() - section.minBlockX() * 256L));
+            buf.writeShort((int) (point.z() - section.minBlockZ() * 256L));
+        }
+        buf.writeByte(patch.top16() - section.minBlockY() * 16 - 1);
+        buf.writeByte(patch.depth());
+        buf.writeFloat(op.roughness);
+        buf.writeInt(op.seed);
+        buf.writeByte(op.styleByte);
+        buf.writeByte(op.localIndices.length);
+        for (int i = 0; i < op.localIndices.length; i++) writeTarget(buf, op, i);
+    }
+
+    private static Op.PatchCarve readPatch(FriendlyByteBuf buf, SectionPos section,
+                                            VoxelSurfaceStyle surface, ImpactEffects effects) {
+        int size = buf.readUnsignedByte();
+        if (size < 3 || size > SurfacePatch.MAX_VERTICES) throw new IllegalArgumentException("Invalid patch vertex count");
+        var points = new ArrayList<SurfacePatch.Point>(size);
+        for (int i = 0; i < size; i++) {
+            points.add(new SurfacePatch.Point(section.minBlockX() * 256L + buf.readShort(),
+                section.minBlockZ() * 256L + buf.readShort()));
+        }
+        int top = section.minBlockY() * 16 + buf.readUnsignedByte() + 1;
+        var patch = SurfacePatch.fromFixed(points, top, buf.readUnsignedByte());
+        float roughness = buf.readFloat();
+        int seed = buf.readInt();
+        byte style = buf.readByte();
+        int n = buf.readUnsignedByte();
+        if (patch == null || !(roughness >= 0 && roughness <= 1) || n < 1 || n > 64) {
+            throw new IllegalArgumentException("Invalid surface patch");
+        }
+        VoxelPruneSupport[] supports = new VoxelPruneSupport[n];
+        short[] ids = readSurfaceTargets(buf, section, patch, supports);
+        return new Op.PatchCarve(patch, roughness, seed, ids, style, surface, effects, supports);
+    }
+
+    private static short[] readSurfaceTargets(FriendlyByteBuf buf, SectionPos section,
+                                               Surface s,
+                                               VoxelPruneSupport[] supports) {
+        short[] ids = new short[supports.length];
+        for (int i = 0; i < ids.length; i++) {
             int id = ids[i] = readTarget(buf, supports, i);
             if ((i > 0 && id <= ids[i - 1]) || !s.overlaps(section.minBlockX() + (id & 15),
                 section.minBlockY() + ((id >> 4) & 15), section.minBlockZ() + (id >> 8))) {
                 throw new IllegalArgumentException("Invalid surface target");
             }
         }
-        return new Op.SurfaceStroke(s, roughness, seed, ids, styleByte, surface, effects, supports);
+        return ids;
     }
 
     // Four high index bits were unused. The common cases add no bytes per block.
@@ -639,6 +715,9 @@ public record SectionVoxelOpsPayload(
                 } else if (op instanceof Op.SurfaceStroke stroke) {
                     buf.writeByte(header(stroke.stroke.tread() == null ? KIND_STROKE : KIND_TREAD, stroke));
                     writeStroke(buf, payload.sectionPos, stroke);
+                } else if (op instanceof Op.PatchCarve patch) {
+                    buf.writeByte(header(KIND_PATCH, patch));
+                    writePatch(buf, payload.sectionPos, patch);
                 } else if (op instanceof Op.FieldCarve f) {
                     buf.writeByte(header(KIND_FIELD, f));
                     writeField(buf, payload.sectionPos, f);
@@ -679,6 +758,7 @@ public record SectionVoxelOpsPayload(
                 switch (kind) {
                     case KIND_STROKE, KIND_TREAD -> ops.add(readStroke(buf, SectionPos.of(sx, sy, sz),
                         surface, effects, kind == KIND_TREAD));
+                    case KIND_PATCH -> ops.add(readPatch(buf, SectionPos.of(sx, sy, sz), surface, effects));
                     case KIND_FIELD -> ops.add(readField(buf, SectionPos.of(sx, sy, sz), surface, effects));
                     case KIND_CLEAR -> {
                         int n = count(buf);

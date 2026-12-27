@@ -25,6 +25,34 @@ public final class VoxelCarveMath {
     private VoxelCarveMath() {
     }
 
+    /** 受平顶状态和目标表约束的水平切削几何。 */
+    public sealed interface Surface permits Stroke, SurfacePatch {
+        /**
+         * 读取切深的基准平面。
+         * @return 未损顶面世界高度，单位 1/16 格
+         */
+        int top16();
+
+        /**
+         * 粗筛顶面所属方块。
+         * @param x 方块 X
+         * @param y 方块 Y
+         * @param z 方块 Z
+         * @return 顶高匹配且水平包围盒相交时为真
+         */
+        boolean overlaps(int x, int y, int z);
+
+        /**
+         * 服务端与客户端共享的确定性采样。
+         * @param pos 目标方块
+         * @param solid 初始实心掩码
+         * @param prior 已挖掩码，可为空
+         * @param profile 本次雕刻参数
+         * @return 新挖掩码，无变化时为 null
+         */
+        long @Nullable [] delta(BlockPos pos, long[] solid, long @Nullable [] prior, VoxelCarveProfile profile);
+    }
+
     /**
      * Fixed-point stroke shared by the server and replay. XZ, full width and depth use
      * units of 1/256 block. The top is the world Y of the original upper face in sixteenths.
@@ -38,8 +66,13 @@ public final class VoxelCarveMath {
      * @param tread periodic transverse imprint or null for a continuous round-ended stroke
      */
     public record Stroke(long ax, long az, long bx, long bz, int top16, int width, int depth,
-                         @Nullable VoxelTread tread) {
+                         @Nullable VoxelTread tread) implements Surface {
         private static final long LIMIT = 30_000_010L * 256;
+
+        @Override
+        public long @Nullable [] delta(BlockPos pos, long[] solid, long @Nullable [] prior, VoxelCarveProfile profile) {
+            return computeSurfaceDelta(pos, solid, prior, this, profile);
+        }
 
         /**
          * Continuous stroke with round ends.

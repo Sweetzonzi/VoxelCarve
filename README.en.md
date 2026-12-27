@@ -75,11 +75,13 @@ repositories {
 }
 
 dependencies {
-    implementation 'io.github.sweetzonzi:voxel_carve-1.21.1-neoforge:1.1.2'
+    implementation 'io.github.sweetzonzi:voxel_carve-1.21.1-neoforge:1.4.0'
     // Optional: bundle via NeoForge Jar-in-Jar (keeps independent JAR boundary for LGPL-3.0 compliance)
-    jarJar 'io.github.sweetzonzi:voxel_carve-1.21.1-neoforge:1.1.2'
+    jarJar 'io.github.sweetzonzi:voxel_carve-1.21.1-neoforge:1.4.0'
 }
 ```
+
+VoxelCarve 1.4.0 uses network protocol 6 for surface patches. Both the client and the server must use protocol 6.
 
 ## Quick Start
 
@@ -100,8 +102,6 @@ VoxelCarveCollector.enqueueCone(serverLevel, entryPos, exitPos, 0.12f, 0.22f, ap
 
 ## Surface strokes and per-operation feedback (1.2.1)
 
-For local development, run `./gradlew publishToMavenLocal`, enable `mavenLocal()` in the consumer, and set both dependencies to `1.3.0`. Both peers must use network protocol 5.
-
 ```java
 var rut = VoxelCarveProfile.rough(0.75f, 0).withScorch(4f / 15)
     .withImpactEffects(VoxelCarveProfile.ImpactEffects.NONE);
@@ -109,6 +109,18 @@ TerrainVoxelDamage.carveSurfaceStroke(serverLevel, start, end, 0.35f, 0.125f, ta
 ```
 
 Call this on the server thread with endpoints at the same surface elevation. Supply a `Map<BlockPos, BlockState>` of authorized flat targets and their expected states. Each segment supports up to 8 blocks of travel, 2 blocks of full width, half a block of depth and 64 targets. Rim noise stays inside the specified envelope. Share a seed across segments. `ImpactEffects.NONE` suppresses impact sounds and debris independently of the surface, scorch and heat. The overload accepting only `ImpactEffects` uses `CLEAN` geometry.
+
+## Convex surface patches (1.4.0)
+
+```java
+var outline = List.of(a, b, c, d);
+TerrainVoxelDamage.carveSurfacePatch(serverLevel, outline, 1f / 16, targets,
+    rut.withSurface(VoxelSurfaceStyle.CHIPPED));
+```
+
+Supply 3–64 world-space `Vec3` vertices in either winding, without repeating the first point. Use a common Y aligned to 1/16 block. The polygon must be strictly convex after XZ quantization to 1/256 block and span at most 8 blocks per axis. For a sweep, take the convex hull of two consecutive footprints of the same convex child. Submit separate supports, elevations and disconnected contact intervals independently.
+
+Call on the server thread with the same target map and depth limits as a surface stroke. Depth is absolute from the intact top. Edge noise stays inside the outline. The API accepts a full `VoxelCarveProfile` or just `ImpactEffects` for a clean cut. Invalid outlines return an empty result.
 
 ## Transverse tread imprints (1.3.0)
 

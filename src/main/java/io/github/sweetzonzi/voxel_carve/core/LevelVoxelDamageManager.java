@@ -957,27 +957,37 @@ public final class LevelVoxelDamageManager {
     public VoxelCarveResult carveSurfaceStroke(Vec3 start, Vec3 end, float width, float depth,
                                                Map<BlockPos, BlockState> targets, VoxelCarveProfile profile,
                                                @Nullable VoxelTread tread) {
+        var stroke = VoxelCarveMath.surfaceStroke(start, end, width, depth, tread);
+        return stroke == null ? VoxelCarveResult.EMPTY : carveSurface(stroke, targets, profile);
+    }
+
+    /**
+     * 服务端主线程核实浅槽或刮面的平顶、预期状态与权限，按区段下发同一几何。
+     * @param shape 已校验的定点几何
+     * @param targets 可写目标及预期状态，至多 64 项
+     * @param profile 采样与表现参数
+     * @return 实际变化统计
+     */
+    public VoxelCarveResult carveSurface(VoxelCarveMath.Surface shape, Map<BlockPos, BlockState> targets,
+                                         VoxelCarveProfile profile) {
         VoxelDamageSettings.Snapshot settings = VoxelDamageSettings.current();
         if (!settings.enabled() || targets.isEmpty() || targets.size() > 64) return VoxelCarveResult.EMPTY;
         java.util.Objects.requireNonNull(profile, "profile");
-        var stroke = VoxelCarveMath.surfaceStroke(start, end, width, depth, tread);
-        if (stroke == null) return VoxelCarveResult.EMPTY;
 
         List<BlockPos> survivors = new ArrayList<>();
         int scorch = profile.quantizedScorch();
         int carved = 0, collapsed = 0;
         for (var target : targets.entrySet()) {
             BlockPos pos = target.getKey().immutable();
-            if (!stroke.overlaps(pos.getX(), pos.getY(), pos.getZ())) continue;
+            if (!shape.overlaps(pos.getX(), pos.getY(), pos.getZ())) continue;
             LevelChunk chunk = getLoadedChunk(pos.getX() >> 4, pos.getZ() >> 4);
             if (chunk == null) continue;
             BlockState state = getBlockStateFast(chunk, pos.getX(), pos.getY(), pos.getZ());
             if (state == null || state != target.getValue() || !isBlockCarvable(level, pos, state)) continue;
             var solid = VoxelSolidMaskCache.get(state);
-            if (solid.flatTop16 != stroke.top16() - pos.getY() * 16) continue;
+            if (solid.flatTop16 != shape.top16() - pos.getY() * 16) continue;
             BlockVoxelDamage prior = getExistingDamage(chunk, pos.asLong());
-            long[] delta = VoxelCarveMath.computeSurfaceDelta(pos, solid.mask,
-                prior == null ? null : prior.carvedMask, stroke, profile);
+            long[] delta = shape.delta(pos, solid.mask, prior == null ? null : prior.carvedMask, profile);
             if (delta == null) continue;
             int result = applyDeltaToBlock(chunk, pos, state, delta, settings, false, scorch);
             if (result > 0) survivors.add(pos);
@@ -988,8 +998,11 @@ public final class LevelVoxelDamageManager {
         PruneBatchResult prune = pruneFloatingBatch(survivors, settings);
         survivingSections(survivors).forEach((section, list) -> {
             short[] ids = toShortArray(list);
-            enqueueClientOp(section, new SectionVoxelOpsPayload.Op.SurfaceStroke(stroke, ids, profile,
-                prune.forSection(section, ids)));
+            var support = prune.forSection(section, ids);
+            enqueueClientOp(section, switch (shape) {
+                case VoxelCarveMath.Stroke s -> new SectionVoxelOpsPayload.Op.SurfaceStroke(s, ids, profile, support);
+                case SurfacePatch p -> new SectionVoxelOpsPayload.Op.PatchCarve(p, ids, profile, support);
+            });
         });
         return new VoxelCarveResult(survivors.size() + collapsed, carved + prune.extraPruned, collapsed + prune.extraCollapsed);
     }

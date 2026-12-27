@@ -14,6 +14,7 @@ import io.github.sweetzonzi.voxel_carve.api.async.VoxelCarveOpMeta;
 import io.github.sweetzonzi.voxel_carve.api.async.VoxelDamageListener;
 import io.github.sweetzonzi.voxel_carve.core.LevelVoxelDamageManager;
 import io.github.sweetzonzi.voxel_carve.core.PistonDamageCarrier;
+import io.github.sweetzonzi.voxel_carve.core.SurfacePatch;
 import io.github.sweetzonzi.voxel_carve.core.VoxelCarveMath;
 import io.github.sweetzonzi.voxel_carve.core.VoxelDamageSettings;
 import net.minecraft.core.BlockPos;
@@ -104,6 +105,35 @@ public final class VoxelCarveGameTest {
             }
         } finally {
             VoxelCarveCollector.unregisterListener(listener);
+        }
+        helper.succeed();
+    }
+
+    @GameTest(template = TEMPLATE, batch = BATCH, timeoutTicks = 120)
+    public static void patchRespectsSurfaceProfileAndAuthorizedTargets(GameTestHelper helper) {
+        ServerLevel level = helper.getLevel();
+        clearArea(helper);
+        var dirt = Blocks.DIRT.defaultBlockState();
+        var manager = LevelVoxelDamageManager.get(level);
+        for (var style : VoxelSurfaceStyle.values()) {
+            BlockPos pos = helper.absolutePos(new BlockPos(1, 2, 1 + style.id()));
+            for (int i = 0; i < 3; i++) {
+                level.setBlockAndUpdate(pos.east(i).below(), Blocks.STONE.defaultBlockState());
+                level.setBlockAndUpdate(pos.east(i), dirt);
+            }
+            var profile = VoxelCarveProfile.rough(.8f, 37).withScorch(.6f).withHeat(.4f)
+                .withSurface(style).withImpactEffects(VoxelCarveProfile.ImpactEffects.NONE);
+            var a = Vec3.atLowerCornerOf(pos.above());
+            var points = List.of(a, a.add(3, 0, .125), a.add(3, 0, .875), a.add(.125, 0, 1));
+            var targets = java.util.Map.of(pos, dirt, pos.east(2), Blocks.GRASS_BLOCK.defaultBlockState());
+            var result = TerrainVoxelDamage.carveSurfacePatch(level, points, .125f, targets, profile);
+            var expected = SurfacePatch.of(points, .125f).delta(pos, VoxelMath.FULL_BLOCK_MASK, null, profile);
+            var damage = manager.getDamage(pos);
+            helper.assertTrue(result.affectedBlocks() == 1 && damage != null && damage.scorchLevel == 9
+                && java.util.Arrays.equals(expected, damage.carvedMask), "Patch profile lost " + style);
+            helper.assertTrue(!manager.hasDamage(pos.east()) && !manager.hasDamage(pos.east(2)), "Unauthorized patch");
+            helper.assertTrue(!TerrainVoxelDamage.carveSurfacePatch(level, points.reversed(), .125f, targets, profile)
+                .hasCarved(), "Retracing a patch must not deepen it");
         }
         helper.succeed();
     }

@@ -39,6 +39,10 @@ public final class VoxelCarveReplay {
             effectCenter = start.lerp(end, 0.5);
             fieldFeatureRadius = s.width() / 512f;
             fieldRadialExtent = (float) (0.5 * start.distanceTo(end) + fieldFeatureRadius);
+        } else if (op instanceof Op.PatchCarve p) {
+            start = end = effectCenter = p.patch().center();
+            fieldFeatureRadius = p.patch().radius();
+            fieldRadialExtent = p.patch().extent();
         } else if (op instanceof Op.PerBlockSphere sphere) {
             start = end = new Vec3(sphere.originX(), sphere.originY(), sphere.originZ());
             effectCenter = start;
@@ -141,6 +145,7 @@ public final class VoxelCarveReplay {
             case Op.ConeCarve c -> VoxelCarveMath.computeConeDelta(pos, solid, prior, null,
                 start, end, c.startRadius(), c.endRadius(), profile);
             case Op.SurfaceStroke s -> VoxelCarveMath.computeSurfaceDelta(pos, solid, prior, s.stroke(), profile);
+            case Op.PatchCarve p -> p.patch().delta(pos, solid, prior, profile);
             case Op.FieldCarve f -> VoxelCarveMath.computeFieldDelta(pos, solid, prior, null, f.field(), profile);
         };
         VoxelPruneSupport support = op.supports()[index];

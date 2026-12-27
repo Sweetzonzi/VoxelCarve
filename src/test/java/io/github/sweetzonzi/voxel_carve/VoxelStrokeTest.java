@@ -8,6 +8,7 @@ import io.github.sweetzonzi.voxel_carve.api.VoxelSurfaceStyle;
 import io.github.sweetzonzi.voxel_carve.api.VoxelTread;
 import io.github.sweetzonzi.voxel_carve.api.async.VoxelCarveOpMeta;
 import io.github.sweetzonzi.voxel_carve.core.VoxelCarveMath;
+import io.github.sweetzonzi.voxel_carve.core.SurfacePatch;
 import io.github.sweetzonzi.voxel_carve.core.VoxelPruneSupport;
 import io.github.sweetzonzi.voxel_carve.network.SectionVoxelDamagePayload;
 import io.github.sweetzonzi.voxel_carve.network.SectionVoxelOpsPayload;
@@ -61,6 +62,66 @@ class VoxelStrokeTest {
             assertFalse(buf.isReadable());
             return packet.ops();
         } finally { buf.release(); }
+    }
+
+    @Test
+    void convexPatchQuantizesOnceAndRejectsUnsafeOutlines() {
+        Vec3 c = B.add(0, 0, .5), d = A.add(0, 0, .5);
+        var box = List.of(A, B, c, d);
+        assertNull(SurfacePatch.of(List.of(A, B), .125f));
+        assertNull(SurfacePatch.of(List.of(A, c, B, d), .125f));
+        assertNull(SurfacePatch.of(List.of(A, B, new Vec3(.5, 1, .6), c, d), .125f));
+        assertNull(SurfacePatch.of(List.of(A, B, c, d, A), .125f));
+        assertNull(SurfacePatch.of(List.of(A, B, B.add(.001, 0, 0), d), .125f));
+        assertNull(SurfacePatch.of(List.of(A, B, c.add(0, .0625, 0)), .125f));
+        assertNull(SurfacePatch.of(List.of(A, B, new Vec3(Double.NaN, 1, 1)), .125f));
+        assertNull(SurfacePatch.of(List.of(A, B.add(8, 0, 0), c), .125f));
+        assertNull(SurfacePatch.of(box, Float.NaN));
+        assertNull(SurfacePatch.of(box, .51f));
+        var s = SurfacePatch.of(box, .125f);
+        var mask = s.delta(BlockPos.ZERO, FULL, null, VoxelCarveProfile.CLEAN);
+        for (int z = 0; z < 16; z++) for (int y = 0; y < 16; y++) for (int x = 0; x < 16; x++) {
+            assertEquals(z >= 8 && y >= 14, VoxelMath.isBitSet(mask, VoxelMath.voxelIndex(x, y, z)));
+        }
+        assertNull(s.delta(BlockPos.ZERO, FULL, mask, VoxelCarveProfile.CLEAN));
+        assertNull(s.delta(BlockPos.ZERO.above(), FULL, null, VoxelCarveProfile.CLEAN));
+    }
+
+    @Test
+    void patchProfilesStayInsideOutlineAndReplayAcrossSections() {
+        var p = new BlockPos(-29_999_984, -17, 29_999_984);
+        var a = Vec3.atLowerCornerOf(p.above()).add(-.78, 0, -.84);
+        var vertices = List.of(a, a.add(1.6, 0, .16), a.add(1.4, 0, 1.55), a.add(.12, 0, 1.7));
+        var patch = SurfacePatch.of(vertices, .125f);
+        var reverse = SurfacePatch.of(vertices.reversed(), .125f);
+        var masks = new java.util.HashSet<List<Long>>();
+        for (VoxelSurfaceStyle style : VoxelSurfaceStyle.values()) {
+            var profile = new VoxelCarveProfile(.93f, 1527, .6f, .8f, style, ImpactEffects.NONE);
+            var mask = new ArrayList<Long>();
+            for (BlockPos pos : List.of(p, p.west(), p.north(), p.west().north())) {
+                var section = SectionPos.of(pos);
+                short id = (short) ((pos.getX() & 15) | (pos.getY() & 15) << 4 | (pos.getZ() & 15) << 8);
+                var op = new Op.PatchCarve(patch, new short[]{id}, profile, new VoxelPruneSupport[1]);
+                var bytes = encode(section, op);
+                var copy = assertInstanceOf(Op.PatchCarve.class, decode(bytes).getFirst());
+                assertEquals(profile, copy.profile());
+                assertEquals(patch.points(), copy.patch().points());
+                assertArrayEquals(bytes, encode(section, copy));
+                var replay = new VoxelCarveReplay(copy);
+                var actual = patch.delta(pos, FULL, null, profile);
+                assertNotNull(actual);
+                assertArrayEquals(actual, reverse.delta(pos, FULL, null, profile));
+                assertArrayEquals(actual, replay.delta(0, pos, FULL, null));
+                assertNull(replay.delta(0, pos, FULL, actual));
+                assertEquals(9, replay.scorchLevelFor(pos));
+                var clean = patch.delta(pos, FULL, null, VoxelCarveProfile.CLEAN);
+                for (int i = 0; i < actual.length; i++) {
+                    assertEquals(0, actual[i] & ~clean[i]);
+                    mask.add(actual[i]);
+                }
+            }
+            assertTrue(masks.add(mask), "Styles should have distinct edges");
+        }
     }
 
     @Test
