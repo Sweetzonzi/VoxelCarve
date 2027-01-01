@@ -1,7 +1,10 @@
 package io.github.sweetzonzi.voxel_carve.gametest;
 
 import dev.ryanhcode.sable.api.SubLevelAssemblyHelper;
+import dev.ryanhcode.sable.api.sublevel.ServerSubLevelContainer;
+import dev.ryanhcode.sable.api.sublevel.SubLevelContainer;
 import dev.ryanhcode.sable.companion.math.BoundingBox3i;
+import dev.ryanhcode.sable.companion.math.BoundingBox3ic;
 import dev.ryanhcode.sable.sublevel.ServerSubLevel;
 import io.github.sweetzonzi.voxel_carve.VoxelCarve;
 import io.github.sweetzonzi.voxel_carve.api.TerrainVoxelDamage;
@@ -168,5 +171,111 @@ public final class SableVoxelCarveGameTest {
             border.setSize(oldSize);
             throw t;
         }
+    }
+
+    @GameTest(template = TEMPLATE, batch = "voxelCarveSableSplit", timeoutTicks = 160)
+    public static void sableAssemblyAndSplitTransferVoxelDamageAndClearOldSlots(GameTestHelper helper) {
+        ServerLevel level = helper.getLevel();
+        BlockPos anchor = helper.absolutePos(new BlockPos(2, 2, 2));
+        level.getChunkSource().addRegionTicket(TicketType.PORTAL, new ChunkPos(anchor), 2, anchor);
+        level.getChunkAt(anchor);
+
+        // 1) 在主世界先搭一座 5×1×1 铁块桥，并在两端提前雕刻上半层（触发 2×2×2 半格碰撞）
+        List<BlockPos> worldBlocks = new ArrayList<>();
+        for (int dx = -2; dx <= 2; dx++) {
+            BlockPos p = anchor.offset(dx, 0, 0);
+            level.setBlockAndUpdate(p, Blocks.IRON_BLOCK.defaultBlockState());
+            worldBlocks.add(p);
+        }
+        BlockPos worldWest = anchor.offset(-2, 0, 0);
+        BlockPos worldEast = anchor.offset(2, 0, 0);
+        VoxelCarveProfile profile = VoxelCarveProfile.blast(0.0f, 17);
+        VoxelCarveResult westRes = TerrainVoxelDamage.carveSphereInBlock(
+            level, worldWest, new Vec3(worldWest.getX() + 0.5, worldWest.getY() + 1.05, worldWest.getZ() + 0.5),
+            0.85f, profile
+        );
+        VoxelCarveResult eastRes = TerrainVoxelDamage.carveSphereInBlock(
+            level, worldEast, new Vec3(worldEast.getX() + 0.5, worldEast.getY() + 1.05, worldEast.getZ() + 0.5),
+            0.85f, profile
+        );
+        helper.assertTrue(westRes.newlyCarvedVoxels() > 1500 && eastRes.newlyCarvedVoxels() > 1500,
+            "装配前两端方块应成功雕刻上半层");
+        float expectedRatio = TerrainVoxelDamage.getRemainingSolidRatio(level, worldWest);
+
+        // 2) 装配为 Sable ServerSubLevel：验证主世界幽灵损伤被清理，且两端微体素损伤与半格碰撞迁移至船体存储坐标
+        ServerSubLevel ship = SubLevelAssemblyHelper.assembleBlocks(
+            level, anchor, worldBlocks,
+            new BoundingBox3i(anchor.offset(-2, 0, 0), anchor.offset(2, 0, 0))
+        );
+        helper.assertTrue(!TerrainVoxelDamage.hasDamage(level, worldWest) && !TerrainVoxelDamage.hasDamage(level, worldEast),
+            "装配搬迁后主世界旧坐标不应残留幽灵微体素损伤");
+
+        BlockPos storageCenter = BlockPos.containing(ship.logicalPose().transformPositionInverse(Vec3.atCenterOf(anchor)));
+        BlockPos storageWest = storageCenter.west(2);
+        BlockPos storageEast = storageCenter.east(2);
+        helper.assertTrue(TerrainVoxelDamage.hasDamage(level, storageWest) && TerrainVoxelDamage.hasDamage(level, storageEast),
+            "装配后的 Sable 船体两端应保留微体素损伤");
+        helper.assertTrue(Math.abs(TerrainVoxelDamage.getRemainingSolidRatio(level, storageWest) - expectedRatio) < 1e-4f,
+            "装配迁移后剩余实心占比应与原块一致");
+        double assembledMaxY = level.getBlockState(storageEast)
+            .getCollisionShape(level, storageEast, CollisionContext.empty())
+            .max(Direction.Axis.Y);
+        helper.assertTrue(assembledMaxY <= 0.5001,
+            "装配迁移后受损块半格碰撞应保持 <=0.5，实际=" + assembledMaxY);
+
+        // 3) 等 2 tick 让 Sable 初始连通热力图建完后，再拆除中段连接块触发自动断裂分裂为两个独立 SubLevel
+        java.util.Set<java.util.UUID> existingIds = new java.util.HashSet<>();
+        for (ServerSubLevel sub : SubLevelContainer.getContainer(level).getAllSubLevels()) {
+            existingIds.add(sub.getUniqueId());
+        }
+        helper.runAfterDelay(2, () -> level.removeBlock(storageCenter, false));
+
+        helper.succeedWhen(() -> {
+            ServerSubLevelContainer container = SubLevelContainer.getContainer(level);
+            ServerSubLevel splitChild = null;
+            for (ServerSubLevel sub : container.getAllSubLevels()) {
+                if (!existingIds.contains(sub.getUniqueId())) {
+                    splitChild = sub;
+                    break;
+                }
+            }
+            helper.assertTrue(splitChild != null, "等待 Sable 连通热力图完成断裂分裂并生成子 SubLevel");
+
+            // 确认旧船体保留了一端、搬空了另一端，且被搬空的旧槽位无幽灵微体素损伤
+            boolean westKept = !level.getBlockState(storageWest).isAir();
+            boolean eastKept = !level.getBlockState(storageEast).isAir();
+            helper.assertTrue(westKept ^ eastKept,
+                "断裂后原船体应仅保留一端，westKept=" + westKept + " eastKept=" + eastKept);
+            BlockPos retainedOldPos = westKept ? storageWest : storageEast;
+            BlockPos vacatedOldPos = westKept ? storageEast : storageWest;
+            helper.assertTrue(TerrainVoxelDamage.hasDamage(level, retainedOldPos),
+                "原船体保留端应继续持有微体素损伤");
+            helper.assertTrue(!TerrainVoxelDamage.hasDamage(level, vacatedOldPos),
+                "被分裂搬走的旧坐标不应残留幽灵微体素损伤");
+
+            // 在新分裂出的 SubLevel 存储包围盒内找到搬迁过去的受损端点，验证损伤与半格碰撞完整迁移
+            BoundingBox3ic childBounds = splitChild.getPlot().getBoundingBox();
+            int damagedOnChild = 0;
+            for (int x = childBounds.minX(); x <= childBounds.maxX(); x++) {
+                for (int y = childBounds.minY(); y <= childBounds.maxY(); y++) {
+                    for (int z = childBounds.minZ(); z <= childBounds.maxZ(); z++) {
+                        BlockPos bp = new BlockPos(x, y, z);
+                        if (TerrainVoxelDamage.hasDamage(level, bp)) {
+                            damagedOnChild++;
+                            float childRatio = TerrainVoxelDamage.getRemainingSolidRatio(level, bp);
+                            helper.assertTrue(Math.abs(childRatio - expectedRatio) < 1e-4f,
+                                "新分裂 SubLevel 上迁移的微体素占比应与原块一致，实际=" + childRatio + " 预期=" + expectedRatio);
+                            double childMaxY = level.getBlockState(bp)
+                                .getCollisionShape(level, bp, CollisionContext.empty())
+                                .max(Direction.Axis.Y);
+                            helper.assertTrue(childMaxY <= 0.5001,
+                                "新分裂 SubLevel 上受损块半格碰撞应保持 <=0.5，实际=" + childMaxY);
+                        }
+                    }
+                }
+            }
+            helper.assertTrue(damagedOnChild == 1,
+                "新分裂出的 SubLevel 应精确迁移 1 个受损端点，实际=" + damagedOnChild);
+        });
     }
 }

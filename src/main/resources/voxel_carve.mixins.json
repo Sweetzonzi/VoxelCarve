@@ -2,6 +2,7 @@
   "required": true,
   "minVersion": "0.8.5",
   "package": "io.github.sweetzonzi.voxel_carve.mixin",
+  "plugin": "io.github.sweetzonzi.voxel_carve.mixin.VoxelCarveMixinPlugin",
   "compatibilityLevel": "JAVA_21",
   "mixins": [
     "AbstractArrowVoxelHoleMixin",
@@ -10,7 +11,8 @@
     "ClipContextAccessor",
     "PistonBaseBlockMixin",
     "PistonMovingBlockEntityMixin",
-    "ServerLevelVoxelDamageMixin"
+    "ServerLevelVoxelDamageMixin",
+    "compat.sable.SableSubLevelAssemblyMixin"
   ],
   "client": [
     "client.LevelRendererHeatMixin"
