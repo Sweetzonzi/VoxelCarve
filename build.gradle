@@ -9,8 +9,18 @@ version = mod_version
 group = mod_group_id
 
 repositories {
+    exclusiveContent {
+        forRepository { maven { url = uri('https://maven.ryanhcode.dev/releases') } }
+        filter { includeGroup 'dev.ryanhcode.sable-companion' }
+    }
     mavenLocal()
     mavenCentral()
+    maven {
+        url = uri('https://www.cursemaven.com')
+        content {
+            includeGroup 'curse.maven'
+        }
+    }
     maven {
         name = 'Sighs Maven'
         url = 'https://maven.sighs.cc/repository/maven-releases/'
@@ -24,6 +34,24 @@ repositories {
         content {
             includeGroup 'maven.modrinth'
         }
+    }
+}
+
+def platformMode = providers.gradleProperty('platformTest').orNull
+def testSable = platformMode == 'sable'
+def sableBinary = 'curse.maven:sable-1312371:8007005'
+
+sourceSets {
+    platformTest {
+        java {
+            if (testSable) {
+                srcDirs = ['src/platformTest/java']
+            } else {
+                srcDirs = []
+            }
+        }
+        compileClasspath += sourceSets.main.output + sourceSets.main.compileClasspath
+        runtimeClasspath += sourceSets.main.output + sourceSets.main.runtimeClasspath
     }
 }
 
@@ -62,6 +90,9 @@ neoForge {
     mods {
         "${mod_id}" {
             sourceSet(sourceSets.main)
+            if (testSable) {
+                sourceSet(sourceSets.platformTest)
+            }
         }
     }
 
@@ -82,6 +113,13 @@ configurations {
 }
 
 dependencies {
+    // Sable 可选兼容（compileOnly，不写入发布 POM，未安装 Sable 时零运行时加载）
+    compileOnly(sableBinary) { transitive = false }
+    compileOnly('dev.ryanhcode.sable-companion:sable-companion-common-1.21.1:1.6.0') { transitive = false }
+    if (testSable) {
+        runtimeOnly(sableBinary) { transitive = false }
+    }
+
     testImplementation 'org.junit.jupiter:junit-jupiter:5.10.2'
     testRuntimeOnly 'org.junit.platform:junit-platform-launcher:1.10.2'
 

@@ -1,14 +1,16 @@
 package io.github.sweetzonzi.voxel_carve.client;
 
 import io.github.sweetzonzi.voxel_carve.api.VoxelCarveProfile;
+import io.github.sweetzonzi.voxel_carve.api.VoxelSpaceProvider;
 import io.github.sweetzonzi.voxel_carve.core.LevelVoxelDamageManager;
 import io.github.sweetzonzi.voxel_carve.core.VoxelBitMath;
 import io.github.sweetzonzi.voxel_carve.core.VoxelCarveMath;
 import io.github.sweetzonzi.voxel_carve.core.VoxelDamageSettings;
-import io.github.sweetzonzi.voxel_carve.network.VoxelCarveReplay;
 import io.github.sweetzonzi.voxel_carve.core.VoxelHalfCollision;
 import io.github.sweetzonzi.voxel_carve.core.VoxelRecoveryGrower;
 import io.github.sweetzonzi.voxel_carve.core.VoxelSolidMaskCache;
+import io.github.sweetzonzi.voxel_carve.core.VoxelSpaceRegistry;
+import io.github.sweetzonzi.voxel_carve.network.VoxelCarveReplay;
 import io.github.sweetzonzi.voxel_carve.network.SectionVoxelDamagePayload;
 import io.github.sweetzonzi.voxel_carve.network.SectionVoxelOpsPayload;
 import it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap;
@@ -38,6 +40,7 @@ import org.jetbrains.annotations.Nullable;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 
 /**
  * 客户端微体素损伤状态表、节流重烘焙调度器与本地碎屑/音效/红热反馈器。
@@ -378,6 +381,14 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
         if (level == null) return;
 
         SectionPos secPos = payload.sectionPos();
+        VoxelSpaceRegistry.ResolvedSpace resolvedSpace =
+            VoxelSpaceRegistry.resolveChunkWithProvider(level, secPos.x(), secPos.z());
+        VoxelSpaceProvider spaceProvider = resolvedSpace != null ? resolvedSpace.provider() : null;
+        VoxelSpaceProvider.ChunkTransform spaceTransform = resolvedSpace != null ? resolvedSpace.transform() : null;
+        Object spaceKey = spaceTransform != null ? VoxelSpaceRegistry.getSpaceKeySafe(spaceTransform) : null;
+        boolean canEmitHeat = (spaceTransform == null) || (spaceKey != null);
+        VoxelSpaceProvider heatProvider = spaceKey != null ? spaceProvider : null;
+        VoxelSpaceProvider.ChunkTransform heatTransform = spaceKey != null ? spaceTransform : null;
         long secLong = secPos.asLong();
         int baseX = secPos.minBlockX();
         int baseY = secPos.minBlockY();
@@ -421,7 +432,7 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
                 int n = Math.min(sm.localIndices().length, sm.faceMasks().length);
                 float featureRadius = 1.4f;
                 float radialExtent = 1.4f;
-                if (heat > 0.03f && baseTau > 0.001f && n > 0) {
+                if (canEmitHeat && heat > 0.03f && baseTau > 0.001f && n > 0) {
                     double maxD2 = 0.0;
                     for (int i = 0; i < n; i++) {
                         int idx = sm.localIndices()[i] & 0xFFF;
@@ -457,17 +468,23 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
                             applyClientSurfaceScorch(secLong, localIdx, mutablePos, faceMask, blockScorch, state);
                         }
                     }
-                    if (heat > 0.03f && baseTau > 0.001f) {
+                    if (canEmitHeat && heat > 0.03f && baseTau > 0.001f) {
                         float blockTau = baseTau * VoxelCarveMath.materialThermalFactor(state) * scaleFactor;
                         if (VoxelDeferredHeatRenderer.INSTANCE.isEnabled()) {
-                            VoxelDeferredHeatRenderer.INSTANCE.addSurfaceHeat(bx, by, bz, faceMask, origin, heat, blockTau, radialExtent);
+                            VoxelDeferredHeatRenderer.INSTANCE.addSurfaceHeat(
+                                bx, by, bz, faceMask, origin, heat, blockTau, radialExtent,
+                                heatProvider, spaceKey, heatTransform
+                            );
                         } else {
                             ClientBlockDamage selfDmg = get(mutablePos);
                             float[] quadData = VoxelDamageMeshBuilder.extractSurfaceMarkHeatQuads(
                                 solidEntry.mask, selfDmg != null ? selfDmg.holes : null, faceMask, bx, by, bz, origin, heat, blockTau
                             );
                             if (quadData.length >= VoxelHeatOverlayRenderer.FLOATS_PER_QUAD) {
-                                VoxelHeatOverlayRenderer.INSTANCE.addSurfacePatch(bx, by, bz, faceMask, quadData, heat);
+                                VoxelHeatOverlayRenderer.INSTANCE.addSurfacePatch(
+                                    bx, by, bz, faceMask, quadData, heat,
+                                    heatProvider, spaceKey, heatTransform
+                                );
                             }
                         }
                     }
@@ -476,7 +493,7 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
                 VoxelCarveReplay replay = new VoxelCarveReplay(s);
                 float heat = VoxelCarveProfile.unpackHeat(s.styleByte());
                 float baseTau = VoxelDamageSettings.heatCoolingTimeConstantSeconds();
-                boolean emitHeat = heat > 0.03f && baseTau > 0.001f;
+                boolean emitHeat = canEmitHeat && heat > 0.03f && baseTau > 0.001f;
                 int n = s.localIndices().length;
                 int[] heatLocalIndices = emitHeat ? new int[n] : null;
                 long[][] heatDeltas = emitHeat ? new long[n][] : null;
@@ -520,6 +537,12 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
                         double fxX = clamp(origin.x, mutablePos.getX(), mutablePos.getX() + 1.0);
                         double fxY = clamp(origin.y, mutablePos.getY(), mutablePos.getY() + 1.0);
                         double fxZ = clamp(origin.z, mutablePos.getZ(), mutablePos.getZ() + 1.0);
+                        if (spaceTransform != null) {
+                            Vec3 worldFx = VoxelSpaceRegistry.toWorldSafe(spaceTransform, new Vec3(fxX, fxY, fxZ));
+                            fxX = worldFx.x;
+                            fxY = worldFx.y;
+                            fxZ = worldFx.z;
+                        }
                         spawnDebrisParticles(mc, level, state, fxX, fxY, fxZ, newlyCarved);
                         if (newlyCarved > bestCarved) {
                             bestCarved = newlyCarved;
@@ -531,7 +554,8 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
                 if (heatCount > 0) {
                     emitHeatPatches(
                         level, secLong, baseX, baseY, baseZ,
-                        heatLocalIndices, heatDeltas, heatRadii, heatRadialExtents, heatCount, heat, baseTau, replay.origin(), mutablePos
+                        heatLocalIndices, heatDeltas, heatRadii, heatRadialExtents, heatCount, heat, baseTau, replay.origin(),
+                        heatProvider, spaceKey, heatTransform, mutablePos
                     );
                 }
                 if (bestState != null && batchCarved > 0) {
@@ -663,7 +687,11 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
     private void emitHeatPatches(
         Level level, long secLong, int baseX, int baseY, int baseZ,
         int[] localIndices, long[][] deltas, float[] featureRadii, float[] radialExtents, int count, float heat, float baseTau,
-        @Nullable Vec3 origin, BlockPos.MutableBlockPos mutablePos
+        @Nullable Vec3 origin,
+        @Nullable VoxelSpaceProvider spaceProvider,
+        @Nullable Object spaceKey,
+        @Nullable VoxelSpaceProvider.ChunkTransform spaceTransform,
+        BlockPos.MutableBlockPos mutablePos
     ) {
         ConcurrentHashMap<Integer, ClientBlockDamage> secMap = sections.get(secLong);
         if (secMap == null) return;
@@ -703,7 +731,8 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
                         if (useDeferred) {
                             VoxelDeferredHeatRenderer.INSTANCE.addProjectedHeat(
                                 nx, ny, nz, nSolid.mask, nDmg != null ? nDmg.holes : null,
-                                deltas[i], dir, origin, heat, nbTau, radialExtents[i]
+                                deltas[i], dir, origin, heat, nbTau, radialExtents[i],
+                                spaceProvider, spaceKey, spaceTransform
                             );
                         } else {
                             float[] projQuads = VoxelDamageMeshBuilder.extractProjectedFaceHeatQuads(
@@ -711,7 +740,8 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
                             );
                             if (projQuads.length >= VoxelHeatOverlayRenderer.FLOATS_PER_QUAD) {
                                 VoxelHeatOverlayRenderer.INSTANCE.addProjectedPatch(
-                                    nx, ny, nz, 1 << dir.getOpposite().get3DDataValue(), projQuads, heat
+                                    nx, ny, nz, 1 << dir.getOpposite().get3DDataValue(), projQuads, heat,
+                                    spaceProvider, spaceKey, spaceTransform
                                 );
                             }
                         }
@@ -720,20 +750,23 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
             }
             if (useDeferred) {
                 VoxelDeferredHeatRenderer.INSTANCE.addCarveHeat(
-                    bx, by, bz, solidEntry.mask, dmg.holes, deltas[i], origin, heat, blockTau, radialExtents[i]
+                    bx, by, bz, solidEntry.mask, dmg.holes, deltas[i], origin, heat, blockTau, radialExtents[i],
+                    spaceProvider, spaceKey, spaceTransform
                 );
             } else {
                 float[] quadData = VoxelDamageMeshBuilder.extractHeatQuads(
                     solidEntry.mask, dmg.holes, deltas[i], exposedMask, bx, by, bz, origin, heat, blockTau
                 );
                 if (quadData.length >= VoxelHeatOverlayRenderer.FLOATS_PER_QUAD) {
-                    VoxelHeatOverlayRenderer.INSTANCE.addPatch(bx, by, bz, quadData, heat);
+                    VoxelHeatOverlayRenderer.INSTANCE.addPatch(
+                        bx, by, bz, quadData, heat, spaceProvider, spaceKey, spaceTransform
+                    );
                 }
             }
         }
     }
 
-    private void applyClientSurfaceScorch(
+    void applyClientSurfaceScorch(
         long secLong, int localIdx, BlockPos pos, int faceMask, int scorchLevel, BlockState state
     ) {
         int delay = VoxelDamageSettings.recoveryDelayTicks();
@@ -836,16 +869,10 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
         VoxelDeferredHeatRenderer.INSTANCE.pruneBlock(pos.getX(), pos.getY(), pos.getZ(), merged);
         int mergedScorch = Math.max(existing != null ? existing.scorchLevel : 0, Math.max(0, Math.min(15, scorchLevel)));
         int effectiveHalf = VoxelHalfCollision.computeEffectiveHalfMask(solidEntry, merged, halfThreshold);
-        ConcurrentHashMap<Integer, ClientBlockDamage> secMap =
-            sections.computeIfAbsent(secLong, k -> new ConcurrentHashMap<>());
         ClientBlockDamage newDamage = new ClientBlockDamage(
             merged, versionCounter.getAndIncrement(), effectiveHalf, mergedScorch
         );
-        ClientBlockDamage prev = secMap.put(localIdx, newDamage);
-        if (prev == null) {
-            adjustAffectedSections(pos, +1);
-        }
-        markSectionDirtyForRebuild(secLong, pos);
+        ClientBlockDamage prev = storeBlockDamage(secLong, localIdx, pos, newDamage);
         int prevHalf = prev != null ? prev.effectiveHalfMask : VoxelHalfCollision.UNCHANGED;
         if (prevHalf != effectiveHalf) {
             Level lvl = Minecraft.getInstance().level;
@@ -854,6 +881,23 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
                 LevelVoxelDamageManager.notifyClientCollisionChanged(lvl, SectionPos.of(secLong));
             }
         }
+    }
+
+    @Nullable ClientBlockDamage storeBlockDamage(
+        long secLong, int localIdx, BlockPos pos, ClientBlockDamage newDamage
+    ) {
+        ConcurrentHashMap<Integer, ClientBlockDamage> secMap =
+            sections.computeIfAbsent(secLong, k -> new ConcurrentHashMap<>());
+        ClientBlockDamage prev = secMap.put(localIdx, newDamage);
+        if (prev == null) {
+            adjustAffectedSections(pos, +1);
+        }
+        markSectionDirtyForRebuild(secLong, pos);
+        return prev;
+    }
+
+    boolean hasPendingDirtySection(long secLong) {
+        return pendingDirtySections.contains(secLong);
     }
 
     /**
@@ -892,6 +936,74 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
     }
 
     /**
+     * 清理指定区块在客户端缓存中的全部 Section 损伤快照、表面焦痕、红热条目与受影响计数，
+     * 并在移除包含半格碰撞缩减的方块时通知客户端碰撞监听器（仅限活跃客户端世界的主线程调用）。
+     *
+     * @param level    客户端世界实例
+     * @param chunkPos 待清理的区块坐标
+     */
+    @Override
+    public void clearChunk(@NotNull Level level, @NotNull ChunkPos chunkPos) {
+        if (!level.isClientSide()) return;
+        Minecraft mc = Minecraft.getInstance();
+        if (mc == null || mc.level != level) return;
+        if (!mc.isSameThread()) {
+            throw new IllegalStateException("clearClientChunk must be called on the client main thread");
+        }
+        clearChunkInternal(
+            chunkPos,
+            level.getMinSection(),
+            level.getMaxSection(),
+            secPos -> LevelVoxelDamageManager.notifyClientCollisionChanged(level, secPos)
+        );
+    }
+
+    void clearChunkInternal(
+        @NotNull ChunkPos chunkPos,
+        int minSec,
+        int maxSec,
+        @Nullable Consumer<SectionPos> onCollisionChanged
+    ) {
+        if (VoxelDeferredHeatRenderer.INSTANCE.activeBlockCount() > 0) {
+            VoxelDeferredHeatRenderer.INSTANCE.removeChunk(chunkPos.x, chunkPos.z);
+        }
+        if (VoxelHeatOverlayRenderer.INSTANCE.activePatchCount() > 0) {
+            VoxelHeatOverlayRenderer.INSTANCE.removeChunk(chunkPos.x, chunkPos.z);
+        }
+        BlockPos.MutableBlockPos mutablePos = new BlockPos.MutableBlockPos();
+        int baseX = chunkPos.getMinBlockX();
+        int baseZ = chunkPos.getMinBlockZ();
+        for (int sy = minSec; sy < maxSec; sy++) {
+            long secLong = SectionPos.asLong(chunkPos.x, sy, chunkPos.z);
+            int baseY = sy << 4;
+            ConcurrentHashMap<Integer, SurfaceScorch> removedSurf = surfaceScorches.remove(secLong);
+            if (removedSurf != null && !removedSurf.isEmpty()) {
+                addSectionCount(secLong, -removedSurf.size());
+            }
+            ConcurrentHashMap<Integer, ClientBlockDamage> removed = sections.remove(secLong);
+            if (removedSurf != null || removed != null) {
+                pendingDirtySections.remove(secLong);
+            }
+            if (removed == null) continue;
+            boolean anyCollisionChanged = false;
+            for (Map.Entry<Integer, ClientBlockDamage> entry : removed.entrySet()) {
+                int localIdx = entry.getKey();
+                int bx = baseX + (localIdx & 15);
+                int by = baseY + ((localIdx >>> 4) & 15);
+                int bz = baseZ + ((localIdx >>> 8) & 15);
+                mutablePos.set(bx, by, bz);
+                adjustAffectedSections(mutablePos, -1);
+                if (entry.getValue().effectiveHalfMask >= 0) {
+                    anyCollisionChanged = true;
+                }
+            }
+            if (anyCollisionChanged && onCollisionChanged != null) {
+                onCollisionChanged.accept(SectionPos.of(secLong));
+            }
+        }
+    }
+
+    /**
      * 客户端区块卸载时回收该区块所有 Section 的损伤快照与受影响计数，防止内存泄漏。
      * <p>
      * <b>调用线程：</b>客户端主线程。
@@ -900,32 +1012,14 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
      */
     @SubscribeEvent
     public void onChunkUnload(ChunkEvent.Unload event) {
-        if (!event.getLevel().isClientSide()) return;
-        ChunkPos chunkPos = event.getChunk().getPos();
-        int minSec = event.getLevel().getMinSection();
-        int maxSec = event.getLevel().getMaxSection();
-        BlockPos.MutableBlockPos mutablePos = new BlockPos.MutableBlockPos();
-        for (int sy = minSec; sy < maxSec; sy++) {
-            long secLong = SectionPos.asLong(chunkPos.x, sy, chunkPos.z);
-            ConcurrentHashMap<Integer, SurfaceScorch> removedSurf = surfaceScorches.remove(secLong);
-            if (removedSurf != null && !removedSurf.isEmpty()) {
-                addSectionCount(secLong, -removedSurf.size());
-            }
-            ConcurrentHashMap<Integer, ClientBlockDamage> removed = sections.remove(secLong);
-            if (removed == null) continue;
-            int baseX = chunkPos.getMinBlockX();
-            int baseY = sy << 4;
-            int baseZ = chunkPos.getMinBlockZ();
-            for (int localIdx : removed.keySet()) {
-                mutablePos.set(baseX + (localIdx & 15), baseY + ((localIdx >>> 4) & 15), baseZ + ((localIdx >>> 8) & 15));
-                adjustAffectedSections(mutablePos, -1);
-            }
-            pendingDirtySections.remove(secLong);
-        }
+        if (!(event.getLevel() instanceof Level level) || !level.isClientSide()) return;
+        clearChunk(level, event.getChunk().getPos());
     }
 
     /**
      * 客户端切换维度或退出世界时清空全部微体素状态表、红热贴片与网格 LRU 缓存。
+     * <p>
+     * 若卸载的并非当前活跃客户端世界（如虚拟预览世界），则跳过清理以免破坏主渲染世界缓存。
      * <p>
      * <b>调用线程：</b>客户端主线程。
      *
@@ -934,6 +1028,12 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
     @SubscribeEvent
     public void onLevelUnload(LevelEvent.Unload event) {
         if (!event.getLevel().isClientSide()) return;
+        Minecraft mc = Minecraft.getInstance();
+        if (mc != null && mc.level != null && event.getLevel() != mc.level) return;
+        clearAllState();
+    }
+
+    void clearAllState() {
         sections.clear();
         surfaceScorches.clear();
         affectedSectionCounts.clear();

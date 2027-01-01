@@ -6,6 +6,7 @@ import io.github.sweetzonzi.voxel_carve.api.VoxelCarveProfile;
 import io.github.sweetzonzi.voxel_carve.api.VoxelCarveResult;
 import io.github.sweetzonzi.voxel_carve.api.VoxelMath;
 import io.github.sweetzonzi.voxel_carve.api.VoxelFieldCarve;
+import io.github.sweetzonzi.voxel_carve.api.VoxelSpaceProvider;
 import io.github.sweetzonzi.voxel_carve.api.VoxelSurfaceStyle;
 import io.github.sweetzonzi.voxel_carve.api.VoxelTread;
 import java.util.List;
@@ -29,6 +30,7 @@ import net.minecraft.world.entity.projectile.Arrow;
 import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.EmptyBlockGetter;
 import net.minecraft.world.level.LightLayer;
+import net.minecraft.world.level.border.WorldBorder;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.GrassBlock;
 import net.minecraft.world.level.block.piston.PistonBaseBlock;
@@ -748,6 +750,153 @@ public final class VoxelCarveGameTest {
                 && Math.abs(TerrainVoxelDamage.getRemainingSolidRatio(level, pos3) - ratioB) < 1e-4f,
                 "拉回后未移动的 pos3 仍应保持泥土 B 的损伤比例");
         });
+    }
+
+    @GameTest(template = TEMPLATE, batch = "voxelCarveSpaceBorder", timeoutTicks = 40)
+    public static void spaceProviderMapsWorldBorderForCarvability(GameTestHelper helper) {
+        ServerLevel level = helper.getLevel();
+        clearArea(helper);
+
+        BlockPos pos = helper.absolutePos(new BlockPos(2, 1, 2));
+        level.setBlockAndUpdate(pos, Blocks.STONE.defaultBlockState());
+
+        WorldBorder border = level.getWorldBorder();
+        double oldCenterX = border.getCenterX();
+        double oldCenterZ = border.getCenterZ();
+        double oldSize = border.getSize();
+
+        VoxelSpaceProvider mapIntoBorder = (lvl, cx, cz) ->
+            (lvl == level && cx == (pos.getX() >> 4) && cz == (pos.getZ() >> 4))
+                ? p -> p.add(1000.0, 0.0, 0.0)
+                : null;
+        VoxelSpaceProvider mapOutOfBorder = (lvl, cx, cz) ->
+            (lvl == level && cx == (pos.getX() >> 4) && cz == (pos.getZ() >> 4))
+                ? p -> p.add(1000.0, 0.0, 0.0)
+                : null;
+
+        try {
+            // 1) 将世界边界缩小并移至 pos 东侧 1000 格处：无提供者时 pos 在边界外不可雕，注册映射后回到边界内可雕
+            border.setCenter(pos.getX() + 1000.5, pos.getZ() + 0.5);
+            border.setSize(16.0);
+            helper.assertTrue(!TerrainVoxelDamage.isBlockCarvable(level, pos),
+                "无空间映射时位于世界边界外的方块应不可雕刻");
+
+            TerrainVoxelDamage.registerSpaceProvider(mapIntoBorder);
+            helper.assertTrue(TerrainVoxelDamage.isBlockCarvable(level, pos),
+                "空间映射将方块落入世界边界内后应允许雕刻");
+            VoxelCarveResult carved = TerrainVoxelDamage.carveSphereInBlock(
+                level, pos, Vec3.atCenterOf(pos), 0.25f, VoxelCarveProfile.CLEAN
+            );
+            helper.assertTrue(carved.newlyCarvedVoxels() > 0 && TerrainVoxelDamage.hasDamage(level, pos),
+                "边界内映射方块应成功产生微体素损伤");
+            TerrainVoxelDamage.unregisterSpaceProvider(mapIntoBorder);
+
+            // 2) 将世界边界移回 pos 处：注册映射将其映出边界后应判定不可雕刻
+            border.setCenter(pos.getX() + 0.5, pos.getZ() + 0.5);
+            border.setSize(16.0);
+            helper.assertTrue(TerrainVoxelDamage.isBlockCarvable(level, pos),
+                "边界居中于 pos 且无映射时应可雕刻");
+
+            TerrainVoxelDamage.registerSpaceProvider(mapOutOfBorder);
+            helper.assertTrue(!TerrainVoxelDamage.isBlockCarvable(level, pos),
+                "空间映射将方块映出世界边界外后应禁止雕刻");
+
+            helper.succeed();
+        } finally {
+            TerrainVoxelDamage.unregisterSpaceProvider(mapIntoBorder);
+            TerrainVoxelDamage.unregisterSpaceProvider(mapOutOfBorder);
+            border.setCenter(oldCenterX, oldCenterZ);
+            border.setSize(oldSize);
+        }
+    }
+
+    @GameTest(template = TEMPLATE, batch = "voxelCarveSpaceRecovery", timeoutTicks = 120)
+    public static void spaceProviderDefersRecoveryForRotatedBlockingEntity(GameTestHelper helper) {
+        ServerLevel level = helper.getLevel();
+        clearArea(helper);
+
+        BlockPos blockedPos = helper.absolutePos(new BlockPos(0, 1, 2));
+        BlockPos freePos = helper.absolutePos(new BlockPos(4, 1, 0));
+        BlockPos mappedCenterBlock = helper.absolutePos(new BlockPos(2, 1, 4));
+        level.setBlockAndUpdate(blockedPos, Blocks.STONE.defaultBlockState());
+        level.setBlockAndUpdate(freePos, Blocks.STONE.defaultBlockState());
+
+        // 绕 blockedPos 中心旋转 45° 并平移到 mappedCenterBlock：
+        // 未旋转盒 X 范围 [cx-0.5, cx+0.5]，45° 旋转后 8 角点外包盒 X 范围 [cx-0.707, cx+0.707]
+        Vec3 pivot = Vec3.atCenterOf(blockedPos);
+        Vec3 targetCenter = Vec3.atCenterOf(mappedCenterBlock);
+        double cos45 = Math.cos(Math.PI / 4.0);
+        double sin45 = Math.sin(Math.PI / 4.0);
+        VoxelSpaceProvider.ChunkTransform rotatedTransform = p -> {
+            double dx = p.x - pivot.x;
+            double dy = p.y - pivot.y;
+            double dz = p.z - pivot.z;
+            return new Vec3(
+                targetCenter.x + dx * cos45 - dz * sin45,
+                targetCenter.y + dy,
+                targetCenter.z + dx * sin45 + dz * cos45
+            );
+        };
+        int targetChunkX = blockedPos.getX() >> 4;
+        int targetChunkZ = blockedPos.getZ() >> 4;
+        VoxelSpaceProvider provider = (lvl, cx, cz) ->
+            (lvl == level && cx == targetChunkX && cz == targetChunkZ) ? rotatedTransform : null;
+
+        VoxelDamageSettings.setTestOverride(new VoxelDamageSettings.Snapshot(
+            true, 0.12f, false, 2, 1, 512, 2, 0.20f, false
+        ));
+        TerrainVoxelDamage.registerSpaceProvider(provider);
+
+        try {
+            // freePos 挖细孔作为进度参照；blockedPos 削掉上半层触发半格碰撞
+            TerrainVoxelDamage.carveTunnel(
+                level,
+                new Vec3(freePos.getX() + 0.5, freePos.getY() + 0.5, freePos.getZ() - 0.1),
+                new Vec3(freePos.getX() + 0.5, freePos.getY() + 0.5, freePos.getZ() + 1.1),
+                0.15f,
+                VoxelCarveProfile.CLEAN
+            );
+            TerrainVoxelDamage.carveSphereInBlock(
+                level,
+                blockedPos,
+                new Vec3(blockedPos.getX() + 0.5, blockedPos.getY() + 1.05, blockedPos.getZ() + 0.5),
+                0.85f,
+                VoxelCarveProfile.CLEAN
+            );
+
+            // 将静止猪放在 targetCenter.x + 1.05（猪宽 0.9，minX = targetCenter.x + 0.60）：
+            // 位于未旋转盒之外（0.50 < 0.60），但落入 45° 旋转 8 角点外包盒之内（0.60 < 0.707）
+            Pig pig = new Pig(EntityType.PIG, level);
+            pig.setNoAi(true);
+            pig.setPos(targetCenter.x + 1.05, mappedCenterBlock.getY() + 0.1, targetCenter.z);
+            level.addFreshEntity(pig);
+
+            boolean[] releasedPig = {false};
+
+            helper.succeedWhen(() -> {
+                if (!releasedPig[0]) {
+                    double maxY = level.getBlockState(blockedPos)
+                        .getCollisionShape(level, blockedPos, CollisionContext.empty())
+                        .max(Direction.Axis.Y);
+                    helper.assertTrue(maxY <= 0.5001,
+                        "旋转外包盒内有占位实体期间不得将半格碰撞升级回满块，实际 maxY=" + maxY);
+                    if (!TerrainVoxelDamage.hasDamage(level, freePos)) {
+                        pig.discard();
+                        releasedPig[0] = true;
+                    }
+                    helper.assertTrue(false, "等待 freePos 愈合并移除世界空间占位实体");
+                }
+
+                helper.assertTrue(!TerrainVoxelDamage.hasDamage(level, blockedPos),
+                    "移除世界空间占位实体后 blockedPos 应继续愈合完毕");
+                TerrainVoxelDamage.unregisterSpaceProvider(provider);
+                VoxelDamageSettings.setTestOverride(null);
+            });
+        } catch (Throwable t) {
+            TerrainVoxelDamage.unregisterSpaceProvider(provider);
+            VoxelDamageSettings.setTestOverride(null);
+            throw t;
+        }
     }
 
     private static void clearArea(GameTestHelper helper) {

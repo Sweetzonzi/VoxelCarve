@@ -3,8 +3,10 @@ package io.github.sweetzonzi.voxel_carve.client;
 import com.mojang.blaze3d.pipeline.RenderTarget;
 import com.mojang.blaze3d.systems.RenderSystem;
 import io.github.sweetzonzi.voxel_carve.VoxelCarve;
+import io.github.sweetzonzi.voxel_carve.api.VoxelSpaceProvider;
 import io.github.sweetzonzi.voxel_carve.core.VoxelDamageSettings;
 import io.github.sweetzonzi.voxel_carve.core.VoxelSolidMaskCache;
+import io.github.sweetzonzi.voxel_carve.core.VoxelSpaceRegistry;
 import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
 import net.minecraft.core.BlockPos;
@@ -21,6 +23,8 @@ import net.neoforged.neoforge.client.event.RenderLevelStageEvent;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.joml.Matrix4f;
+import org.joml.Quaternionf;
+import org.joml.Vector4f;
 import org.lwjgl.BufferUtils;
 import org.lwjgl.opengl.GL11;
 import org.lwjgl.opengl.GL12;
@@ -39,6 +43,7 @@ import java.nio.ByteBuffer;
 import java.nio.FloatBuffer;
 import java.nio.IntBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.Optional;
 
 /**
@@ -131,17 +136,31 @@ public final class VoxelDeferredHeatRenderer {
     private int locFogEnd = -1;
     private int locCheckOpaque = -1;
     private int locCheckFinal = -1;
+    private int locTargetSpaceSlot = -1;
+    private int locSpaceScale = -1;
 
-    // Iris 延迟提交帧状态
+    // 帧级与多空间延迟绘制复用的零 GC 临时对象
     private final Matrix4f capturedView = new Matrix4f();
     private final Matrix4f capturedProj = new Matrix4f();
-    private final Matrix4f invViewProj = new Matrix4f();
-    private final Matrix4f scratchMat = new Matrix4f();
+    private final Matrix4f viewProjMat = new Matrix4f();
+    private final Matrix4f worldInvViewProj = new Matrix4f();
+    private final Matrix4f spaceInvViewProj = new Matrix4f();
+    private final Matrix4f linearW2LMat = new Matrix4f();
+    private final Quaternionf scratchInvQuat = new Quaternionf();
+    private final Vector4f scratchClip = new Vector4f();
+    private final VoxelSpaceProvider.RenderPose scratchPose = new VoxelSpaceProvider.RenderPose();
+    private final VoxelSpaceProvider.RenderPose[] capturedSpacePoses =
+        new VoxelSpaceProvider.RenderPose[VoxelHeatFieldStore.MAX_SPACES];
+    private final boolean[] capturedSpaceValid = new boolean[VoxelHeatFieldStore.MAX_SPACES];
+    private final int[] scissorRect = new int[4];
     private double capturedCamX, capturedCamY, capturedCamZ;
     private boolean irisTerrainCaptured = false;
     private boolean irisOpaqueCaptured = false;
 
     private VoxelDeferredHeatRenderer() {
+        for (int s = 1; s < VoxelHeatFieldStore.MAX_SPACES; s++) {
+            capturedSpacePoses[s] = new VoxelSpaceProvider.RenderPose();
+        }
     }
 
     /** 当前是否应走延迟红热路径（受配置开关与硬件可用性双控）。 */
@@ -171,6 +190,25 @@ public final class VoxelDeferredHeatRenderer {
         store.addCarveHeat(bx, by, bz, solid, allHoles, delta, origin, baseHeat, blockTauBase, radialExtent);
     }
 
+    public void addCarveHeat(
+        int bx, int by, int bz,
+        long @NotNull [] solid,
+        long @Nullable [] allHoles,
+        long @NotNull [] delta,
+        @Nullable Vec3 origin,
+        float baseHeat,
+        float blockTauBase,
+        float radialExtent,
+        @Nullable VoxelSpaceProvider spaceProvider,
+        @Nullable Object spaceKey,
+        @Nullable VoxelSpaceProvider.ChunkTransform spaceTransform
+    ) {
+        store.addCarveHeat(
+            bx, by, bz, solid, allHoles, delta, origin, baseHeat, blockTauBase, radialExtent,
+            spaceProvider, spaceKey, spaceTransform
+        );
+    }
+
     public void addProjectedHeat(
         int nbX, int nbY, int nbZ,
         long @NotNull [] neighborSolid,
@@ -188,6 +226,26 @@ public final class VoxelDeferredHeatRenderer {
         );
     }
 
+    public void addProjectedHeat(
+        int nbX, int nbY, int nbZ,
+        long @NotNull [] neighborSolid,
+        long @Nullable [] neighborHoles,
+        long @NotNull [] sourceDelta,
+        @NotNull Direction sourceToNeighbor,
+        @Nullable Vec3 origin,
+        float baseHeat,
+        float blockTauBase,
+        float radialExtent,
+        @Nullable VoxelSpaceProvider spaceProvider,
+        @Nullable Object spaceKey,
+        @Nullable VoxelSpaceProvider.ChunkTransform spaceTransform
+    ) {
+        store.addProjectedHeat(
+            nbX, nbY, nbZ, neighborSolid, neighborHoles, sourceDelta, sourceToNeighbor,
+            origin, baseHeat, blockTauBase, radialExtent, spaceProvider, spaceKey, spaceTransform
+        );
+    }
+
     public void addSurfaceHeat(
         int bx, int by, int bz,
         int faceMask,
@@ -197,6 +255,23 @@ public final class VoxelDeferredHeatRenderer {
         float radialExtent
     ) {
         store.addSurfaceHeat(bx, by, bz, faceMask, origin, baseHeat, blockTauBase, radialExtent);
+    }
+
+    public void addSurfaceHeat(
+        int bx, int by, int bz,
+        int faceMask,
+        @Nullable Vec3 origin,
+        float baseHeat,
+        float blockTauBase,
+        float radialExtent,
+        @Nullable VoxelSpaceProvider spaceProvider,
+        @Nullable Object spaceKey,
+        @Nullable VoxelSpaceProvider.ChunkTransform spaceTransform
+    ) {
+        store.addSurfaceHeat(
+            bx, by, bz, faceMask, origin, baseHeat, blockTauBase, radialExtent,
+            spaceProvider, spaceKey, spaceTransform
+        );
     }
 
     public void pruneBlock(int bx, int by, int bz, long @NotNull [] mergedHoles) {
@@ -211,8 +286,13 @@ public final class VoxelDeferredHeatRenderer {
         store.removeBlock(pos.getX(), pos.getY(), pos.getZ());
     }
 
+    public void removeChunk(int chunkX, int chunkZ) {
+        store.removeChunk(chunkX, chunkZ);
+    }
+
     public void clear() {
         store.clear();
+        Arrays.fill(capturedSpaceValid, false);
         irisTerrainCaptured = false;
         irisOpaqueCaptured = false;
         liveCheckCursor = 0;
@@ -262,6 +342,19 @@ public final class VoxelDeferredHeatRenderer {
                 double px = store.entryBlockX(idx) + 0.15 + rand.nextDouble() * 0.70;
                 double py = store.entryBlockY(idx) + 0.20 + rand.nextDouble() * 0.75;
                 double pz = store.entryBlockZ(idx) + 0.15 + rand.nextDouble() * 0.70;
+                int spaceSlot = store.entrySpaceSlot(idx);
+                if (spaceSlot != 0) {
+                    VoxelSpaceProvider provider = store.spaceProvider(spaceSlot);
+                    VoxelSpaceProvider.ChunkTransform transform = store.spaceTransform(spaceSlot);
+                    if (provider == null || transform == null
+                        || !VoxelSpaceRegistry.fillRenderPoseSafe(provider, transform, level, 1.0f, scratchPose)) {
+                        continue;
+                    }
+                    Vec3 worldSmoke = scratchPose.transformPoint(px, py, pz);
+                    px = worldSmoke.x;
+                    py = worldSmoke.y;
+                    pz = worldSmoke.z;
+                }
                 level.addParticle(
                     ParticleTypes.SMOKE,
                     px, py, pz,
@@ -331,13 +424,26 @@ public final class VoxelDeferredHeatRenderer {
 
         Camera camera = event.getCamera();
         Vec3 camPos = camera.getPosition();
+        float partialTick = event.getPartialTick().getGameTimeDeltaPartialTick(false);
         if (IrisCompat.isShaderPackInUse()) {
-            // Iris 模式：在固态/镂空地形刚画完时仅拷贝纯地形深度，避免侵扰光影 GBuffer
+            // Iris 模式：在固态/镂空地形刚画完时仅拷贝纯地形深度并同步快照活跃子空间位姿，确保与地形深度同帧同姿态
             capturedView.set(event.getModelViewMatrix());
             capturedProj.set(event.getProjectionMatrix());
             capturedCamX = camPos.x;
             capturedCamY = camPos.y;
             capturedCamZ = camPos.z;
+            Arrays.fill(capturedSpaceValid, false);
+            if (store.activeMovingSpaceCount() > 0) {
+                for (int s = 1; s < VoxelHeatFieldStore.MAX_SPACES; s++) {
+                    if (store.spaceBlockCount(s) <= 0) continue;
+                    VoxelSpaceProvider provider = store.spaceProvider(s);
+                    VoxelSpaceProvider.ChunkTransform transform = store.spaceTransform(s);
+                    if (provider != null && transform != null
+                        && VoxelSpaceRegistry.fillRenderPoseSafe(provider, transform, mc.level, partialTick, capturedSpacePoses[s])) {
+                        capturedSpaceValid[s] = true;
+                    }
+                }
+            }
             glState.capture();
             try {
                 ensureDepthTargets(mainTarget.width, mainTarget.height);
@@ -348,7 +454,7 @@ public final class VoxelDeferredHeatRenderer {
             }
         } else {
             // 非光影模式：直接在 AFTER_CUTOUT_BLOCKS 一遍出图（实体/水/粒子尚未绘制）
-            renderNonIrisPass(mainTarget, event.getModelViewMatrix(), event.getProjectionMatrix(), camPos);
+            renderNonIrisPass(mc.level, mainTarget, event.getModelViewMatrix(), event.getProjectionMatrix(), camPos, partialTick);
         }
     }
 
@@ -401,24 +507,28 @@ public final class VoxelDeferredHeatRenderer {
                 copyDepthToR32F(finalDepthId, finalDepthFbo, depthWidth, depthHeight);
             }
             uploadDirtyStoreData();
-            computeInvViewProj(capturedView, capturedProj);
+            computeViewProjAndInverse(capturedView, capturedProj);
 
             GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, mainTarget.frameBufferId);
             GL11.glViewport(0, 0, mainTarget.width, mainTarget.height);
-            drawDeferredHeatPass(
-                nowMs, capturedCamX, capturedCamY, capturedCamZ,
+            drawAllSpacePasses(
+                mc.level, nowMs, capturedCamX, capturedCamY, capturedCamZ,
                 hadOpaque, hasFinal,
                 // Iris FinalPass 后已做完光影雾，使用温和远距衰减避免超远穿雾
-                64.0f, 224.0f
+                64.0f, 224.0f,
+                true, 0f
             );
         } catch (RuntimeException e) {
             failRenderer("Deferred heat Iris pass failed", e);
         } finally {
+            Arrays.fill(capturedSpaceValid, false);
             glState.restore();
         }
     }
 
-    private void renderNonIrisPass(RenderTarget mainTarget, Matrix4f view, Matrix4f proj, Vec3 camPos) {
+    private void renderNonIrisPass(
+        Level level, RenderTarget mainTarget, Matrix4f view, Matrix4f proj, Vec3 camPos, float partialTick
+    ) {
         long nowMs = System.currentTimeMillis();
         if (store.purgeExpired(nowMs) == 0) return;
 
@@ -430,15 +540,16 @@ public final class VoxelDeferredHeatRenderer {
             ensureDepthTargets(mainTarget.width, mainTarget.height);
             copyDepthToR32F(depthTexId, terrainDepthFbo, depthWidth, depthHeight);
             uploadDirtyStoreData();
-            computeInvViewProj(view, proj);
+            computeViewProjAndInverse(view, proj);
 
             GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, mainTarget.frameBufferId);
             GL11.glViewport(0, 0, mainTarget.width, mainTarget.height);
             float fogStart = RenderSystem.getShaderFogStart();
             float fogEnd = RenderSystem.getShaderFogEnd();
-            drawDeferredHeatPass(
-                nowMs, camPos.x, camPos.y, camPos.z,
-                false, false, fogStart, fogEnd
+            drawAllSpacePasses(
+                level, nowMs, camPos.x, camPos.y, camPos.z,
+                false, false, fogStart, fogEnd,
+                false, partialTick
             );
         } catch (RuntimeException e) {
             failRenderer("Deferred heat non-Iris pass failed", e);
@@ -447,9 +558,115 @@ public final class VoxelDeferredHeatRenderer {
         }
     }
 
-    private void drawDeferredHeatPass(
+    private void drawAllSpacePasses(
+        Level level,
         long nowMs,
         double camX, double camY, double camZ,
+        boolean checkOpaque,
+        boolean checkFinal,
+        float fogStart,
+        float fogEnd,
+        boolean useCapturedPoses,
+        float partialTick
+    ) {
+        store.ensureAllDirtySpaceBounds();
+        beginHeatPasses(nowMs, checkOpaque, checkFinal, fogStart, fogEnd);
+
+        // 1) 槽 0：固定世界地形
+        if (store.spaceBlockCount(0) > 0) {
+            GL11.glDisable(GL11.GL_SCISSOR_TEST);
+            drawSingleSpacePass(
+                worldInvViewProj,
+                camX, camY, camZ,
+                store.spaceBoundsMinX(0), store.spaceBoundsMinY(0), store.spaceBoundsMinZ(0),
+                store.spaceBoundsMaxX(0), store.spaceBoundsMaxY(0), store.spaceBoundsMaxZ(0),
+                0, 1.0f, 1.0f, 1.0f
+            );
+        }
+
+        // 2) 槽 1..31：处于活跃红热状态的移动子空间（复用同一张深度与热力纹理，按局部反投影绘制）
+        if (store.activeMovingSpaceCount() > 0) {
+            for (int s = 1; s < VoxelHeatFieldStore.MAX_SPACES; s++) {
+                if (store.spaceBlockCount(s) <= 0) continue;
+                VoxelSpaceProvider.RenderPose pose;
+                if (useCapturedPoses) {
+                    if (!capturedSpaceValid[s]) continue;
+                    pose = capturedSpacePoses[s];
+                } else {
+                    VoxelSpaceProvider provider = store.spaceProvider(s);
+                    VoxelSpaceProvider.ChunkTransform transform = store.spaceTransform(s);
+                    if (provider == null || transform == null
+                        || !VoxelSpaceRegistry.fillRenderPoseSafe(provider, transform, level, partialTick, scratchPose)) {
+                        continue;
+                    }
+                    pose = scratchPose;
+                }
+
+                // CPU double 精度计算局部相机坐标：camLocal = localPivot + (R^-1 * (camWorld - worldPos)) / scale
+                double dx = camX - pose.worldPosX;
+                double dy = camY - pose.worldPosY;
+                double dz = camZ - pose.worldPosZ;
+                double qx = -pose.rotX;
+                double qy = -pose.rotY;
+                double qz = -pose.rotZ;
+                double qw = pose.rotW;
+                double tx = 2.0 * (qy * dz - qz * dy);
+                double ty = 2.0 * (qz * dx - qx * dz);
+                double tz = 2.0 * (qx * dy - qy * dx);
+                double rx = dx + qw * tx + (qy * tz - qz * ty);
+                double ry = dy + qw * ty + (qz * tx - qx * tz);
+                double rz = dz + qw * tz + (qx * ty - qy * tx);
+                double camLx = pose.localPivotX + rx / pose.scaleX;
+                double camLy = pose.localPivotY + ry / pose.scaleY;
+                double camLz = pose.localPivotZ + rz / pose.scaleZ;
+                if (!Double.isFinite(camLx) || !Double.isFinite(camLy) || !Double.isFinite(camLz)
+                    || Math.abs(camLx) > 1.0e9 || Math.abs(camLy) > 1.0e9 || Math.abs(camLz) > 1.0e9) {
+                    continue;
+                }
+
+                int minX = store.spaceBoundsMinX(s);
+                int minY = store.spaceBoundsMinY(s);
+                int minZ = store.spaceBoundsMinZ(s);
+                int maxX = store.spaceBoundsMaxX(s);
+                int maxY = store.spaceBoundsMaxY(s);
+                int maxZ = store.spaceBoundsMaxZ(s);
+
+                int scissorState = computeSubspaceScissor(
+                    pose, camX, camY, camZ, minX, minY, minZ, maxX, maxY, maxZ, scissorRect
+                );
+                if (scissorState < 0) {
+                    // 整块活跃热区位于视锥之外，0 GPU 开销跳过
+                    continue;
+                }
+                if (scissorState > 0) {
+                    GL11.glEnable(GL11.GL_SCISSOR_TEST);
+                    GL11.glScissor(scissorRect[0], scissorRect[1], scissorRect[2], scissorRect[3]);
+                } else {
+                    // 跨越近平面时显式关闭 Scissor 回退全屏，避免沿用上一子空间裁剪框
+                    GL11.glDisable(GL11.GL_SCISSOR_TEST);
+                }
+
+                // 严格按 S^-1 * R^T 顺序构造世界→局部线性矩阵，兼容非均匀缩放
+                scratchInvQuat.set((float) qx, (float) qy, (float) qz, (float) qw);
+                linearW2LMat.scaling(
+                    (float) (1.0 / pose.scaleX),
+                    (float) (1.0 / pose.scaleY),
+                    (float) (1.0 / pose.scaleZ)
+                ).rotate(scratchInvQuat);
+                linearW2LMat.mul(worldInvViewProj, spaceInvViewProj);
+
+                drawSingleSpacePass(
+                    spaceInvViewProj,
+                    camLx, camLy, camLz,
+                    minX, minY, minZ, maxX, maxY, maxZ,
+                    s, (float) pose.scaleX, (float) pose.scaleY, (float) pose.scaleZ
+                );
+            }
+        }
+    }
+
+    private void beginHeatPasses(
+        long nowMs,
         boolean checkOpaque,
         boolean checkFinal,
         float fogStart,
@@ -484,31 +701,8 @@ public final class VoxelDeferredHeatRenderer {
         set1i(locMetaTex, 4);
         set1i(locMaskTex, 5);
 
-        if (locInvViewProj >= 0) {
-            matrixBuf.clear();
-            invViewProj.get(matrixBuf);
-            GL20.glUniformMatrix4fv(locInvViewProj, false, matrixBuf);
-        }
         if (locInvScreenSize >= 0) {
             GL20.glUniform2f(locInvScreenSize, 1.0f / depthWidth, 1.0f / depthHeight);
-        }
-
-        int camBx = (int) Math.floor(camX);
-        int camBy = (int) Math.floor(camY);
-        int camBz = (int) Math.floor(camZ);
-        if (locCamBlock >= 0) {
-            GL20.glUniform3i(locCamBlock, camBx, camBy, camBz);
-        }
-        if (locCamFrac >= 0) {
-            GL20.glUniform3f(locCamFrac, (float) (camX - camBx), (float) (camY - camBy), (float) (camZ - camBz));
-        }
-
-        store.ensureBounds();
-        if (locBoundsMin >= 0) {
-            GL20.glUniform3i(locBoundsMin, store.boundsMinX(), store.boundsMinY(), store.boundsMinZ());
-        }
-        if (locBoundsMax >= 0) {
-            GL20.glUniform3i(locBoundsMax, store.boundsMaxX(), store.boundsMaxY(), store.boundsMaxZ());
         }
         if (locNowSec >= 0) {
             GL20.glUniform1f(locNowSec, store.currentTimeSeconds(nowMs));
@@ -523,13 +717,145 @@ public final class VoxelDeferredHeatRenderer {
         set1i(locCheckFinal, checkFinal ? 1 : 0);
 
         GL30.glBindVertexArray(vao);
+    }
+
+    private void drawSingleSpacePass(
+        Matrix4f invVp,
+        double camX, double camY, double camZ,
+        int minX, int minY, int minZ,
+        int maxX, int maxY, int maxZ,
+        int spaceSlot,
+        float scaleX, float scaleY, float scaleZ
+    ) {
+        if (locInvViewProj >= 0) {
+            matrixBuf.clear();
+            invVp.get(matrixBuf);
+            GL20.glUniformMatrix4fv(locInvViewProj, false, matrixBuf);
+        }
+        int camBx = (int) Math.floor(camX);
+        int camBy = (int) Math.floor(camY);
+        int camBz = (int) Math.floor(camZ);
+        if (locCamBlock >= 0) {
+            GL20.glUniform3i(locCamBlock, camBx, camBy, camBz);
+        }
+        if (locCamFrac >= 0) {
+            GL20.glUniform3f(locCamFrac, (float) (camX - camBx), (float) (camY - camBy), (float) (camZ - camBz));
+        }
+        if (locBoundsMin >= 0) {
+            GL20.glUniform3i(locBoundsMin, minX, minY, minZ);
+        }
+        if (locBoundsMax >= 0) {
+            GL20.glUniform3i(locBoundsMax, maxX, maxY, maxZ);
+        }
+        set1i(locTargetSpaceSlot, spaceSlot);
+        if (locSpaceScale >= 0) {
+            GL20.glUniform3f(locSpaceScale, scaleX, scaleY, scaleZ);
+        }
         GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 3);
     }
 
-    private void computeInvViewProj(Matrix4f view, Matrix4f proj) {
-        // InvViewProj = Inv(View) * Inv(Proj) = Inv(Proj * View)
-        scratchMat.set(proj).mul(view);
-        invViewProj.set(scratchMat).invert();
+    /**
+     * 对移动子空间热区存储包围盒做 8 角点视锥剔除与屏幕 Scissor 框投影（零堆分配）。
+     *
+     * @return {@code -1} 表示完全在视锥外可跳过；{@code 0} 表示跨近平面需回退全屏；{@code 1} 表示 {@code outRect} 已填入紧致 Scissor 框
+     */
+    private int computeSubspaceScissor(
+        VoxelSpaceProvider.RenderPose pose,
+        double camX, double camY, double camZ,
+        int minX, int minY, int minZ,
+        int maxX, int maxY, int maxZ,
+        int[] outRect
+    ) {
+        double loX = minX - 1.0, hiX = maxX + 2.0;
+        double loY = minY - 1.0, hiY = maxY + 2.0;
+        double loZ = minZ - 1.0, hiZ = maxZ + 2.0;
+        double baseWx = pose.worldPosX - camX;
+        double baseWy = pose.worldPosY - camY;
+        double baseWz = pose.worldPosZ - camZ;
+
+        int allOut = 0x3F;
+        boolean canScissor = true;
+        float minNdcX = Float.POSITIVE_INFINITY;
+        float minNdcY = Float.POSITIVE_INFINITY;
+        float maxNdcX = Float.NEGATIVE_INFINITY;
+        float maxNdcY = Float.NEGATIVE_INFINITY;
+
+        for (int mask = 0; mask < 8; mask++) {
+            double lx = (mask & 1) == 0 ? loX : hiX;
+            double ly = (mask & 2) == 0 ? loY : hiY;
+            double lz = (mask & 4) == 0 ? loZ : hiZ;
+
+            double sx = (lx - pose.localPivotX) * pose.scaleX;
+            double sy = (ly - pose.localPivotY) * pose.scaleY;
+            double sz = (lz - pose.localPivotZ) * pose.scaleZ;
+            double tx = 2.0 * (pose.rotY * sz - pose.rotZ * sy);
+            double ty = 2.0 * (pose.rotZ * sx - pose.rotX * sz);
+            double tz = 2.0 * (pose.rotX * sy - pose.rotY * sx);
+            double relWx = baseWx + sx + pose.rotW * tx + (pose.rotY * tz - pose.rotZ * ty);
+            double relWy = baseWy + sy + pose.rotW * ty + (pose.rotZ * tx - pose.rotX * tz);
+            double relWz = baseWz + sz + pose.rotW * tz + (pose.rotX * ty - pose.rotY * tx);
+
+            scratchClip.set((float) relWx, (float) relWy, (float) relWz, 1.0f);
+            viewProjMat.transform(scratchClip);
+            float cx = scratchClip.x;
+            float cy = scratchClip.y;
+            float cz = scratchClip.z;
+            float cw = scratchClip.w;
+
+            int out = 0;
+            if (cx < -cw) out |= 1;
+            if (cx > cw) out |= 2;
+            if (cy < -cw) out |= 4;
+            if (cy > cw) out |= 8;
+            if (cz < -cw) out |= 16;
+            if (cz > cw) out |= 32;
+            allOut &= out;
+
+            // 严格要求角点位于近平面之前（z >= -w 且 w > 1e-4），避免眼平面与近平面间 NDC 爆炸
+            if (cw <= 1.0e-4f || cz < -cw) {
+                canScissor = false;
+            } else if (canScissor) {
+                float invW = 1.0f / cw;
+                float nx = cx * invW;
+                float ny = cy * invW;
+                if (nx < minNdcX) minNdcX = nx;
+                if (nx > maxNdcX) maxNdcX = nx;
+                if (ny < minNdcY) minNdcY = ny;
+                if (ny > maxNdcY) maxNdcY = ny;
+            }
+        }
+
+        if (allOut != 0) {
+            return -1;
+        }
+        if (!canScissor) {
+            return 0;
+        }
+
+        float cMinX = Math.max(-1.0f, Math.min(1.0f, minNdcX));
+        float cMaxX = Math.max(-1.0f, Math.min(1.0f, maxNdcX));
+        float cMinY = Math.max(-1.0f, Math.min(1.0f, minNdcY));
+        float cMaxY = Math.max(-1.0f, Math.min(1.0f, maxNdcY));
+
+        int px0 = Math.max(0, (int) Math.floor((cMinX * 0.5f + 0.5f) * depthWidth) - 2);
+        int py0 = Math.max(0, (int) Math.floor((cMinY * 0.5f + 0.5f) * depthHeight) - 2);
+        int px1 = Math.min(depthWidth, (int) Math.ceil((cMaxX * 0.5f + 0.5f) * depthWidth) + 2);
+        int py1 = Math.min(depthHeight, (int) Math.ceil((cMaxY * 0.5f + 0.5f) * depthHeight) + 2);
+        int pw = px1 - px0;
+        int ph = py1 - py0;
+        if (pw <= 0 || ph <= 0) {
+            return -1;
+        }
+        outRect[0] = px0;
+        outRect[1] = py0;
+        outRect[2] = pw;
+        outRect[3] = ph;
+        return 1;
+    }
+
+    private void computeViewProjAndInverse(Matrix4f view, Matrix4f proj) {
+        viewProjMat.set(proj).mul(view);
+        worldInvViewProj.set(viewProjMat).invert();
     }
 
     private void copyDepthToR32F(int srcDepthTex, int dstFbo, int w, int h) {
@@ -704,6 +1030,8 @@ public final class VoxelDeferredHeatRenderer {
         locFogEnd = GL20.glGetUniformLocation(heatProgram, "uFogEnd");
         locCheckOpaque = GL20.glGetUniformLocation(heatProgram, "uCheckOpaque");
         locCheckFinal = GL20.glGetUniformLocation(heatProgram, "uCheckFinal");
+        locTargetSpaceSlot = GL20.glGetUniformLocation(heatProgram, "uTargetSpaceSlot");
+        locSpaceScale = GL20.glGetUniformLocation(heatProgram, "uSpaceScale");
     }
 
     private void ensureDepthTargets(int w, int h) {
@@ -870,6 +1198,7 @@ public final class VoxelDeferredHeatRenderer {
         final int[] textures = new int[UNITS];
         final int[] samplers = new int[UNITS];
         final int[] viewport = new int[4];
+        final int[] scissorBox = new int[4];
         boolean depthTest;
         boolean blend;
         boolean cull;
@@ -896,6 +1225,7 @@ public final class VoxelDeferredHeatRenderer {
             }
             GL13.glActiveTexture(activeTexture);
             GL11.glGetIntegerv(GL11.GL_VIEWPORT, viewport);
+            GL11.glGetIntegerv(GL11.GL_SCISSOR_BOX, scissorBox);
             depthTest = GL11.glIsEnabled(GL11.GL_DEPTH_TEST);
             blend = GL11.glIsEnabled(GL11.GL_BLEND);
             cull = GL11.glIsEnabled(GL11.GL_CULL_FACE);
@@ -923,6 +1253,7 @@ public final class VoxelDeferredHeatRenderer {
             }
             GL13.glActiveTexture(activeTexture);
             GL11.glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+            GL11.glScissor(scissorBox[0], scissorBox[1], scissorBox[2], scissorBox[3]);
             toggle(GL11.GL_DEPTH_TEST, depthTest);
             toggle(GL11.GL_BLEND, blend);
             toggle(GL11.GL_CULL_FACE, cull);

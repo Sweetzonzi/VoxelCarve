@@ -18,6 +18,8 @@ uniform float uFogStart;
 uniform float uFogEnd;
 uniform int uCheckOpaque;
 uniform int uCheckFinal;
+uniform int uTargetSpaceSlot;
+uniform vec3 uSpaceScale;
 
 in vec2 vUv;
 out vec4 fragColor;
@@ -58,6 +60,8 @@ int lookupBlock(ivec3 target, out uvec4 outHeader) {
         int entryIdx = int(stored - 1u);
         uvec4 hdr = fetchMeta(entryIdx, 0);
         if (ivec3(int(hdr.x), int(hdr.y), int(hdr.z)) == target) {
+            // 仅在坐标命中后再校验空间槽，绝不因探测链上遇到其他空间的不同坐标而提前终止
+            if (int(hdr.w >> 27u) != uTargetSpaceSlot) return -1;
             outHeader = hdr;
             return entryIdx;
         }
@@ -248,7 +252,7 @@ bool evaluateProbe(
 
     // 1) 微体素 16³ 精确热力通道（洞壁 + 1 体素熔融唇边 + 邻块穿孔投影）
     if ((flags & FLAG_HAS_VOXEL_MASK) != 0u) {
-        int maskSlot = int((flags >> 16u) & 65535u);
+        int maskSlot = int((flags >> 15u) & 4095u);
         ivec3 v = clamp(ivec3(floor(localPos * 16.0)), ivec3(0), ivec3(15));
         float hitCov = sampleHotVoxel(maskSlot, v) ? 1.0 : 0.0;
 
@@ -431,10 +435,12 @@ void main() {
     vec4 bb = sampleBlackbody(veinTemp);
     if (bb.a <= 0.008) discard;
 
-    // 原版雾效衰减（非 Iris 模式传入真实雾起止；Iris 模式下 uFogEnd 设为远距衰减）
+    // 原版雾效衰减（非 Iris 模式传入真实雾起止；Iris 模式下 uFogEnd 设为远距衰减；
+    // 按 uSpaceScale 还原精确世界雾距，兼容非均匀缩放移动子空间）
     float fogAtten = 1.0;
     if (uFogEnd > uFogStart) {
-        fogAtten = 1.0 - smoothstep(uFogStart, uFogEnd, dist);
+        float worldDist = length(relC * uSpaceScale);
+        fogAtten = 1.0 - smoothstep(uFogStart, uFogEnd, worldDist);
         if (fogAtten <= 0.005) discard;
     }
 

@@ -10,6 +10,7 @@ import io.github.sweetzonzi.voxel_carve.network.SectionVoxelOpsPayload;
 import net.neoforged.api.distmarker.Dist;
 import net.neoforged.bus.api.IEventBus;
 import net.neoforged.fml.ModContainer;
+import net.neoforged.fml.ModList;
 import net.neoforged.fml.common.Mod;
 import net.neoforged.fml.config.ModConfig;
 import net.neoforged.fml.loading.FMLEnvironment;
@@ -78,6 +79,14 @@ public final class VoxelCarve {
 
         if (FMLEnvironment.dist == Dist.CLIENT) {
             VoxelCarveClient.init(modEventBus);
+        }
+
+        if (ModList.get().isLoaded("sable")) {
+            try {
+                io.github.sweetzonzi.voxel_carve.compat.sable.SableCompat.init(FMLEnvironment.dist == Dist.CLIENT);
+            } catch (Throwable t) {
+                LOGGER.warn("Failed to initialize optional Sable compatibility; falling back to default behavior", t);
+            }
         }
     }
 

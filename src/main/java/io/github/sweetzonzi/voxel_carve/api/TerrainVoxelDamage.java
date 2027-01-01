@@ -5,16 +5,21 @@ import io.github.sweetzonzi.voxel_carve.core.SurfacePatch;
 import io.github.sweetzonzi.voxel_carve.core.VoxelBitMath;
 import io.github.sweetzonzi.voxel_carve.core.VoxelSliceWalker;
 import io.github.sweetzonzi.voxel_carve.core.VoxelSolidMaskCache;
+import io.github.sweetzonzi.voxel_carve.core.VoxelSpaceRegistry;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.phys.Vec3;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 
 /**
  * 地形 {@code 16×16×16} 微体素破坏的主线程对外统一入口。
@@ -53,6 +58,122 @@ import java.util.Map;
 public final class TerrainVoxelDamage {
 
     private TerrainVoxelDamage() {
+    }
+
+    // ==================== 非恒等空间映射与区块同步维护 ====================
+
+    /**
+     * 注册全局非恒等空间映射提供者（幂等去重，支持多个模组共存）。
+     * <p>
+     * 多个提供者按注册顺序依次查询，命中首个非 {@code null} {@link VoxelSpaceProvider.ChunkTransform} 即返回。
+     * <p>
+     * <b>线程安全：</b>任意线程安全（内部使用并发写时复制列表）；建议在模组通用初始化阶段注册。
+     *
+     * @param provider 空间映射提供者（不可为 {@code null}）
+     */
+    public static void registerSpaceProvider(@NotNull VoxelSpaceProvider provider) {
+        VoxelSpaceRegistry.register(provider);
+    }
+
+    /**
+     * 注销已注册的全局非恒等空间映射提供者。
+     * <p>
+     * <b>线程安全：</b>任意线程安全。
+     *
+     * @param provider 待注销的空间映射提供者（不可为 {@code null}）
+     */
+    public static void unregisterSpaceProvider(@NotNull VoxelSpaceProvider provider) {
+        VoxelSpaceRegistry.unregister(provider);
+    }
+
+    /**
+     * 服务端主线程向指定玩家全量同步某个已加载区块内现存的微体素损伤快照。
+     * <p>
+     * 适用于绕过原版 {@code PlayerChunkSender} / {@code ChunkWatchEvent.Sent} 的子空间或移动结构
+     * （如玩家重登或进入追踪范围时补发初始损伤）。区块未加载、无微体素损伤或玩家当前不在 {@code level} 所属维度时为空操作。
+     * <p>
+     * <b>关键时序要求：</b>调用方必须在对应区块的方块数据包已经发送给 {@code player} <b>之后</b>再调用本方法；
+     * 若先于方块数据包到达，客户端按空气计算半格碰撞掩码将导致碰撞与光照更新失效。
+     * <p>
+     * <b>线程安全：</b>仅限服务端主线程调用；跨线程调用将抛出 {@link IllegalStateException}。
+     *
+     * @param level    目标服务端世界（不可为 {@code null}）
+     * @param player   接收快照的服务端玩家（不可为 {@code null}）
+     * @param chunkPos 目标区块坐标（不可为 {@code null}）
+     * @throws IllegalStateException 在非服务端主线程调用时抛出
+     */
+    public static void syncChunkToPlayer(
+        @NotNull ServerLevel level,
+        @NotNull ServerPlayer player,
+        @NotNull ChunkPos chunkPos
+    ) {
+        Objects.requireNonNull(level, "level");
+        Objects.requireNonNull(player, "player");
+        Objects.requireNonNull(chunkPos, "chunkPos");
+        if (!level.getServer().isSameThread()) {
+            throw new IllegalStateException("syncChunkToPlayer must be called on the server main thread");
+        }
+        if (player.serverLevel() != level) return;
+        LevelVoxelDamageManager.get(level).syncChunkToPlayer(chunkPos, player);
+    }
+
+    /**
+     * 服务端主线程向指定玩家全量同步指定 {@link LevelChunk} 内现存的微体素损伤快照。
+     * <p>
+     * 当调用方在发包钩子中已持有目标区块实例时，可优先使用本重载以避免重复查区块缓存。
+     * 无微体素损伤或玩家当前不在 {@code level} 所属维度时为空操作。
+     * <p>
+     * <b>关键时序要求：</b>必须在 {@code chunk} 的方块数据包已经发送给 {@code player} <b>之后</b>调用。
+     * <p>
+     * <b>线程安全：</b>仅限服务端主线程调用；跨线程调用将抛出 {@link IllegalStateException}。
+     *
+     * @param level  目标服务端世界（不可为 {@code null}）
+     * @param player 接收快照的服务端玩家（不可为 {@code null}）
+     * @param chunk  目标已加载区块（不可为 {@code null}，且必须属于 {@code level}）
+     * @throws IllegalStateException    在非服务端主线程调用时抛出
+     * @throws IllegalArgumentException 当 {@code chunk} 不属于 {@code level} 时抛出
+     */
+    public static void syncChunkToPlayer(
+        @NotNull ServerLevel level,
+        @NotNull ServerPlayer player,
+        @NotNull LevelChunk chunk
+    ) {
+        Objects.requireNonNull(level, "level");
+        Objects.requireNonNull(player, "player");
+        Objects.requireNonNull(chunk, "chunk");
+        if (!level.getServer().isSameThread()) {
+            throw new IllegalStateException("syncChunkToPlayer must be called on the server main thread");
+        }
+        if (chunk.getLevel() != level) {
+            throw new IllegalArgumentException("Chunk does not belong to the given ServerLevel");
+        }
+        if (player.serverLevel() != level) return;
+        LevelVoxelDamageManager.get(level).sendChunkToPlayer(chunk, player);
+    }
+
+    /**
+     * 客户端主线程清理指定区块在客户端缓存中的微体素损伤、表面焦痕与红热条目，并在存在碰撞缩减方块时通知客户端碰撞监听器。
+     * <p>
+     * 适用于未触发原版 {@code ChunkEvent.Unload} 的子空间或移动结构离场清理。
+     * 在服务端调用、未初始化客户端桥接或传入非当前活跃客户端世界（如虚拟预览世界）时均为空操作。
+     * <p>
+     * <b>渲染边界说明：</b>本方法仅清理客户端缓存状态，不会触发区块网格重烘焙或光照刷新，
+     * 因此仅适用于区块卸载或离场清理，不可用于仍在渲染中的区块清空损伤。
+     * <p>
+     * <b>线程安全：</b>仅限客户端主线程调用；在活跃客户端世界下跨线程调用将抛出 {@link IllegalStateException}。
+     *
+     * @param level    目标客户端世界（不可为 {@code null}）
+     * @param chunkPos 待清理的区块坐标（不可为 {@code null}）
+     * @throws IllegalStateException 在活跃客户端世界的非主线程调用时抛出
+     */
+    public static void clearClientChunk(@NotNull Level level, @NotNull ChunkPos chunkPos) {
+        Objects.requireNonNull(level, "level");
+        Objects.requireNonNull(chunkPos, "chunkPos");
+        if (!level.isClientSide()) return;
+        LevelVoxelDamageManager.ClientVoxelQueryBridge bridge = LevelVoxelDamageManager.getClientQueryBridge();
+        if (bridge != null) {
+            bridge.clearChunk(level, chunkPos);
+        }
     }
 
     // ==================== 全局规则只读查询 ====================
