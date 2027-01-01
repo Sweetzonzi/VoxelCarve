@@ -3,10 +3,12 @@ package io.github.sweetzonzi.voxel_carve.client;
 import com.mojang.blaze3d.vertex.DefaultVertexFormat;
 import com.mojang.blaze3d.vertex.VertexConsumer;
 import com.mojang.blaze3d.vertex.VertexFormat;
+import io.github.sweetzonzi.voxel_carve.api.VoxelSpaceProvider;
 import io.github.sweetzonzi.voxel_carve.core.VoxelBitMath;
 import io.github.sweetzonzi.voxel_carve.core.VoxelCarveMath;
 import io.github.sweetzonzi.voxel_carve.core.VoxelDamageSettings;
 import io.github.sweetzonzi.voxel_carve.core.VoxelSolidMaskCache;
+import io.github.sweetzonzi.voxel_carve.core.VoxelSpaceRegistry;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.MultiBufferSource;
 import net.minecraft.client.renderer.RenderStateShard;
@@ -22,9 +24,13 @@ import net.minecraft.world.phys.Vec3;
 import net.minecraftforge.client.event.RenderLevelStageEvent;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
+import org.joml.FrustumIntersection;
 import org.joml.Matrix4f;
+import org.joml.Quaternionf;
 
 import java.util.Arrays;
+import java.util.Objects;
 
 /**
  * 地形微体素红热余温实时叠画渲染器（区块零重烘、视锥剔除、零每帧堆分配与余烟粒子）。
@@ -49,6 +55,7 @@ public final class VoxelHeatOverlayRenderer {
     public static final int FLOATS_PER_QUAD = 15;
 
     private static final int MAX_ACTIVE_PATCHES = 384;
+    private static final int MAX_FRAME_SPACE_CACHE = 32;
     private static final int MAX_SMOKE_WISPS_PER_TICK = 4;
     private static final byte KIND_CARVE = 0;
     private static final byte KIND_PROJECTED = 1;
@@ -56,7 +63,7 @@ public final class VoxelHeatOverlayRenderer {
     private static final long SAME_EVENT_DEDUPE_MS = 120L;
 
     /**
-     * 附着于单个方块的一次独立雕刻红热贴片组（紧凑原始字段 + 预构建视锥包围盒，支持每面片独立传热常数）。
+     * 附着于单个方块的一次独立雕刻红热贴片组（紧凑原始字段 + 预构建视锥包围盒，支持每面片独立传热常数及可选移动子空间）。
      */
     private static final class HotCarvePatch {
         final int blockX;
@@ -69,11 +76,17 @@ public final class VoxelHeatOverlayRenderer {
         long durationMs;
         final byte kind;
         int faceMask;
+        final @Nullable VoxelSpaceProvider spaceProvider;
+        final @Nullable Object spaceKey;
+        final @Nullable VoxelSpaceProvider.ChunkTransform spaceTransform;
 
         HotCarvePatch(
             int blockX, int blockY, int blockZ,
             float[] quadData, long spawnTimeMs, long durationMs,
-            byte kind, int faceMask
+            byte kind, int faceMask,
+            @Nullable VoxelSpaceProvider spaceProvider,
+            @Nullable Object spaceKey,
+            @Nullable VoxelSpaceProvider.ChunkTransform spaceTransform
         ) {
             this.blockX = blockX;
             this.blockY = blockY;
@@ -85,6 +98,9 @@ public final class VoxelHeatOverlayRenderer {
             this.durationMs = durationMs;
             this.kind = kind;
             this.faceMask = faceMask;
+            this.spaceProvider = spaceProvider;
+            this.spaceKey = spaceKey;
+            this.spaceTransform = spaceTransform;
         }
     }
 
@@ -113,7 +129,31 @@ public final class VoxelHeatOverlayRenderer {
     private int activeCount = 0;
     private final BlockPos.MutableBlockPos liveCheckPos = new BlockPos.MutableBlockPos();
 
+    // 渲染热路径零 GC 预分配缓存（每帧解析每个活跃移动子空间一次，绘制结束即清空外部引用）
+    private final @Nullable VoxelSpaceProvider[] frameSpaceProviders = new VoxelSpaceProvider[MAX_FRAME_SPACE_CACHE];
+    private final @Nullable Object[] frameSpaceKeys = new Object[MAX_FRAME_SPACE_CACHE];
+    private final VoxelSpaceProvider.RenderPose[] frameSpacePoses = new VoxelSpaceProvider.RenderPose[MAX_FRAME_SPACE_CACHE];
+    private final boolean[] frameSpaceValid = new boolean[MAX_FRAME_SPACE_CACHE];
+    private final Matrix4f[] frameSpaceRotScale = new Matrix4f[MAX_FRAME_SPACE_CACHE];
+    private final float[] frameSpaceHalfExtX = new float[MAX_FRAME_SPACE_CACHE];
+    private final float[] frameSpaceHalfExtY = new float[MAX_FRAME_SPACE_CACHE];
+    private final float[] frameSpaceHalfExtZ = new float[MAX_FRAME_SPACE_CACHE];
+    private final float[] frameSpaceHalfDiagX = new float[MAX_FRAME_SPACE_CACHE];
+    private final float[] frameSpaceHalfDiagY = new float[MAX_FRAME_SPACE_CACHE];
+    private final float[] frameSpaceHalfDiagZ = new float[MAX_FRAME_SPACE_CACHE];
+    private final Matrix4f scratchViewProj = new Matrix4f();
+    private final FrustumIntersection scratchFrustum = new FrustumIntersection();
+    private final Matrix4f scratchBlockToCam = new Matrix4f();
+    private final Matrix4f scratchPatchMat = new Matrix4f();
+    private final Matrix4f scratchFallbackRotScale = new Matrix4f();
+    private final Quaternionf scratchQuat = new Quaternionf();
+    private final VoxelSpaceProvider.RenderPose scratchPose = new VoxelSpaceProvider.RenderPose();
+
     private VoxelHeatOverlayRenderer() {
+        for (int i = 0; i < MAX_FRAME_SPACE_CACHE; i++) {
+            frameSpacePoses[i] = new VoxelSpaceProvider.RenderPose();
+            frameSpaceRotScale[i] = new Matrix4f();
+        }
     }
 
     /**
@@ -141,7 +181,23 @@ public final class VoxelHeatOverlayRenderer {
      * @param initialHeat 初始热强度，范围 {@code [0, 1]}（{@code <= 0.03f} 时忽略）
      */
     public void addPatch(int blockX, int blockY, int blockZ, float @NotNull [] quadData, float initialHeat) {
-        addPatchInternal(blockX, blockY, blockZ, quadData, initialHeat, KIND_CARVE, 0, System.currentTimeMillis());
+        addPatchInternal(
+            blockX, blockY, blockZ, quadData, initialHeat, KIND_CARVE, 0,
+            null, null, null, System.currentTimeMillis()
+        );
+    }
+
+    /** 追加可归属移动子空间的雕刻红热冷却面片。 */
+    public void addPatch(
+        int blockX, int blockY, int blockZ, float @NotNull [] quadData, float initialHeat,
+        @Nullable VoxelSpaceProvider spaceProvider,
+        @Nullable Object spaceKey,
+        @Nullable VoxelSpaceProvider.ChunkTransform spaceTransform
+    ) {
+        addPatchInternal(
+            blockX, blockY, blockZ, quadData, initialHeat, KIND_CARVE, 0,
+            spaceProvider, spaceKey, spaceTransform, System.currentTimeMillis()
+        );
     }
 
     /**
@@ -150,7 +206,23 @@ public final class VoxelHeatOverlayRenderer {
     public void addProjectedPatch(
         int blockX, int blockY, int blockZ, int faceMask, float @NotNull [] quadData, float initialHeat
     ) {
-        addPatchInternal(blockX, blockY, blockZ, quadData, initialHeat, KIND_PROJECTED, faceMask, System.currentTimeMillis());
+        addPatchInternal(
+            blockX, blockY, blockZ, quadData, initialHeat, KIND_PROJECTED, faceMask,
+            null, null, null, System.currentTimeMillis()
+        );
+    }
+
+    /** 追加可归属移动子空间的穿孔邻块暴露面红热接力贴片。 */
+    public void addProjectedPatch(
+        int blockX, int blockY, int blockZ, int faceMask, float @NotNull [] quadData, float initialHeat,
+        @Nullable VoxelSpaceProvider spaceProvider,
+        @Nullable Object spaceKey,
+        @Nullable VoxelSpaceProvider.ChunkTransform spaceTransform
+    ) {
+        addPatchInternal(
+            blockX, blockY, blockZ, quadData, initialHeat, KIND_PROJECTED, faceMask,
+            spaceProvider, spaceKey, spaceTransform, System.currentTimeMillis()
+        );
     }
 
     /**
@@ -159,19 +231,41 @@ public final class VoxelHeatOverlayRenderer {
     public void addSurfacePatch(
         int blockX, int blockY, int blockZ, int faceMask, float @NotNull [] quadData, float initialHeat
     ) {
-        addPatchInternal(blockX, blockY, blockZ, quadData, initialHeat, KIND_SURFACE, faceMask, System.currentTimeMillis());
+        addPatchInternal(
+            blockX, blockY, blockZ, quadData, initialHeat, KIND_SURFACE, faceMask,
+            null, null, null, System.currentTimeMillis()
+        );
+    }
+
+    /** 追加可归属移动子空间的崩毁/炸毁空腔暴露面红热接力贴片。 */
+    public void addSurfacePatch(
+        int blockX, int blockY, int blockZ, int faceMask, float @NotNull [] quadData, float initialHeat,
+        @Nullable VoxelSpaceProvider spaceProvider,
+        @Nullable Object spaceKey,
+        @Nullable VoxelSpaceProvider.ChunkTransform spaceTransform
+    ) {
+        addPatchInternal(
+            blockX, blockY, blockZ, quadData, initialHeat, KIND_SURFACE, faceMask,
+            spaceProvider, spaceKey, spaceTransform, System.currentTimeMillis()
+        );
     }
 
     void addProjectedPatchAt(
         int blockX, int blockY, int blockZ, int faceMask, float @NotNull [] quadData, float initialHeat, long nowMs
     ) {
-        addPatchInternal(blockX, blockY, blockZ, quadData, initialHeat, KIND_PROJECTED, faceMask, nowMs);
+        addPatchInternal(
+            blockX, blockY, blockZ, quadData, initialHeat, KIND_PROJECTED, faceMask,
+            null, null, null, nowMs
+        );
     }
 
     void addSurfacePatchAt(
         int blockX, int blockY, int blockZ, int faceMask, float @NotNull [] quadData, float initialHeat, long nowMs
     ) {
-        addPatchInternal(blockX, blockY, blockZ, quadData, initialHeat, KIND_SURFACE, faceMask, nowMs);
+        addPatchInternal(
+            blockX, blockY, blockZ, quadData, initialHeat, KIND_SURFACE, faceMask,
+            null, null, null, nowMs
+        );
     }
 
     int totalActiveQuadCount() {
@@ -209,7 +303,11 @@ public final class VoxelHeatOverlayRenderer {
     }
 
     private void addPatchInternal(
-        int blockX, int blockY, int blockZ, float[] quadData, float initialHeat, byte kind, int faceMask, long now
+        int blockX, int blockY, int blockZ, float[] quadData, float initialHeat, byte kind, int faceMask,
+        @Nullable VoxelSpaceProvider spaceProvider,
+        @Nullable Object spaceKey,
+        @Nullable VoxelSpaceProvider.ChunkTransform spaceTransform,
+        long now
     ) {
         if (quadData.length < FLOATS_PER_QUAD || initialHeat <= 0.03f) return;
         if (VoxelDamageSettings.heatCoolingTimeConstantSeconds() <= 0.001f) return;
@@ -302,7 +400,8 @@ public final class VoxelHeatOverlayRenderer {
             activeCount = MAX_ACTIVE_PATCHES - 1;
         }
         activePatches[activeCount++] = new HotCarvePatch(
-            blockX, blockY, blockZ, working, now, durationMs, kind, faceMask
+            blockX, blockY, blockZ, working, now, durationMs, kind, faceMask,
+            spaceProvider, spaceKey, spaceTransform
         );
     }
 
@@ -470,6 +569,32 @@ public final class VoxelHeatOverlayRenderer {
     }
 
     /**
+     * 移除指定区块内全部活跃红热贴片（区块卸载或子空间离场时立即回收）。
+     *
+     * @param chunkX 区块 X 坐标
+     * @param chunkZ 区块 Z 坐标
+     */
+    public void removeChunk(int chunkX, int chunkZ) {
+        int count = activeCount;
+        if (count == 0) return;
+        int write = 0;
+        for (int read = 0; read < count; read++) {
+            HotCarvePatch patch = activePatches[read];
+            if ((patch.blockX >> 4) == chunkX && (patch.blockZ >> 4) == chunkZ) {
+                continue;
+            }
+            if (write != read) {
+                activePatches[write] = patch;
+            }
+            write++;
+        }
+        if (write < count) {
+            Arrays.fill(activePatches, write, count, null);
+            activeCount = write;
+        }
+    }
+
+    /**
      * 清空全部活跃红热贴片（客户端世界卸载时调用，仅限客户端主线程）。
      */
     public void clear() {
@@ -528,6 +653,17 @@ public final class VoxelHeatOverlayRenderer {
                     double px = patch.blockX + (data[off] + data[off + 6]) * 0.5;
                     double py = patch.blockY + (data[off + 1] + data[off + 7]) * 0.5;
                     double pz = patch.blockZ + (data[off + 2] + data[off + 8]) * 0.5;
+                    if (patch.spaceKey != null) {
+                        if (patch.spaceProvider == null || patch.spaceTransform == null
+                            || !VoxelSpaceRegistry.fillRenderPoseSafe(
+                                patch.spaceProvider, patch.spaceTransform, level, 1.0f, scratchPose)) {
+                            continue;
+                        }
+                        Vec3 worldSmoke = scratchPose.transformPoint(px, py, pz);
+                        px = worldSmoke.x;
+                        py = worldSmoke.y;
+                        pz = worldSmoke.z;
+                    }
                     level.addParticle(
                         ParticleTypes.SMOKE,
                         px, py, pz,
@@ -573,73 +709,201 @@ public final class VoxelHeatOverlayRenderer {
         double camX = cam.x;
         double camY = cam.y;
         double camZ = cam.z;
+        float partialTick = event.getPartialTick();
         Frustum frustum = event.getFrustum();
-        Matrix4f matrix = event.getPoseStack().last().pose();
+        Matrix4f baseMatrix = event.getPoseStack().last().pose();
 
         MultiBufferSource.BufferSource bufferSource = mc.renderBuffers().bufferSource();
         VertexConsumer consumer = null;
         Level level = mc.level;
 
-        int write = 0;
-        for (int read = 0; read < count; read++) {
-            HotCarvePatch patch = activePatches[read];
-            long elapsed = now - patch.spawnTimeMs;
-            if (elapsed >= patch.durationMs) {
-                continue;
-            }
-            liveCheckPos.set(patch.blockX, patch.blockY, patch.blockZ);
-            BlockState liveState = level.getBlockState(liveCheckPos);
-            if (liveState.isAir() || VoxelSolidMaskCache.getSolidCount(liveState) <= 0) {
-                continue;
-            }
-            if (write != read) {
-                activePatches[write] = patch;
-            }
-            write++;
+        boolean frustumBuilt = false;
+        int frameSpaceCount = 0;
 
-            if (!frustum.isVisible(patch.bounds)) continue;
-
-            float elapsedSec = elapsed * 0.001f;
-            float ox = (float) (patch.blockX - camX);
-            float oy = (float) (patch.blockY - camY);
-            float oz = (float) (patch.blockZ - camZ);
-
-            float[] data = patch.quadData;
-            int limit = patch.quadCount * FLOATS_PER_QUAD;
-            for (int off = 0; off < limit; off += FLOATS_PER_QUAD) {
-                float temp = VoxelCarveMath.bernoulliCoolingTemp(data[off + 13], data[off + 14], elapsedSec);
-                if (temp <= VoxelCarveMath.VISIBLE_TEMP_CUTOFF) continue;
-                int argb = sampleBlackbodyArgb(temp);
-                int baseA = (argb >>> 24) & 0xFF;
-                if (baseA <= 2) continue;
-
-                if (consumer == null) {
-                    consumer = bufferSource.getBuffer(RenderTypeHolder.HEAT_RENDER_TYPE);
+        try {
+            int write = 0;
+            for (int read = 0; read < count; read++) {
+                HotCarvePatch patch = activePatches[read];
+                long elapsed = now - patch.spawnTimeMs;
+                if (elapsed >= patch.durationMs) {
+                    continue;
                 }
+                liveCheckPos.set(patch.blockX, patch.blockY, patch.blockZ);
+                BlockState liveState = level.getBlockState(liveCheckPos);
+                if (liveState.isAir() || VoxelSolidMaskCache.getSolidCount(liveState) <= 0) {
+                    continue;
+                }
+                if (write != read) {
+                    activePatches[write] = patch;
+                }
+                write++;
 
-                int baseR = (argb >>> 16) & 0xFF;
-                int baseG = (argb >>> 8) & 0xFF;
-                int baseB = argb & 0xFF;
-                float fw = data[off + 12];
-                if (fw < 0f) fw = 0f;
-                else if (fw > 1f) fw = 1f;
-                int r = (int) (baseR * fw);
-                int g = (int) (baseG * fw);
-                int b = (int) (baseB * fw);
-                consumer.vertex(matrix, ox + data[off],     oy + data[off + 1],  oz + data[off + 2]).color(r, g, b, baseA).endVertex();
-                consumer.vertex(matrix, ox + data[off + 3], oy + data[off + 4],  oz + data[off + 5]).color(r, g, b, baseA).endVertex();
-                consumer.vertex(matrix, ox + data[off + 6], oy + data[off + 7],  oz + data[off + 8]).color(r, g, b, baseA).endVertex();
-                consumer.vertex(matrix, ox + data[off + 9], oy + data[off + 10], oz + data[off + 11]).color(r, g, b, baseA).endVertex();
+                float elapsedSec = elapsed * 0.001f;
+                float[] data = patch.quadData;
+                int limit = patch.quadCount * FLOATS_PER_QUAD;
+
+                if (patch.spaceKey == null) {
+                    if (!frustum.isVisible(patch.bounds)) continue;
+                    float ox = (float) (patch.blockX - camX);
+                    float oy = (float) (patch.blockY - camY);
+                    float oz = (float) (patch.blockZ - camZ);
+                    consumer = emitPatchQuads(bufferSource, consumer, baseMatrix, data, limit, elapsedSec, ox, oy, oz);
+                } else {
+                    if (patch.spaceProvider == null || patch.spaceTransform == null) continue;
+                    if (!frustumBuilt) {
+                        scratchViewProj.set(event.getProjectionMatrix()).mul(baseMatrix);
+                        scratchFrustum.set(scratchViewProj);
+                        frustumBuilt = true;
+                    }
+                    int slot = -1;
+                    for (int s = 0; s < frameSpaceCount; s++) {
+                        if (frameSpaceProviders[s] == patch.spaceProvider
+                            && Objects.equals(frameSpaceKeys[s], patch.spaceKey)) {
+                            slot = s;
+                            break;
+                        }
+                    }
+
+                    VoxelSpaceProvider.RenderPose pose;
+                    Matrix4f rotScale;
+                    float halfExtX, halfExtY, halfExtZ;
+                    float halfDiagX, halfDiagY, halfDiagZ;
+
+                    if (slot >= 0) {
+                        if (!frameSpaceValid[slot]) continue;
+                        pose = frameSpacePoses[slot];
+                        rotScale = frameSpaceRotScale[slot];
+                        halfExtX = frameSpaceHalfExtX[slot];
+                        halfExtY = frameSpaceHalfExtY[slot];
+                        halfExtZ = frameSpaceHalfExtZ[slot];
+                        halfDiagX = frameSpaceHalfDiagX[slot];
+                        halfDiagY = frameSpaceHalfDiagY[slot];
+                        halfDiagZ = frameSpaceHalfDiagZ[slot];
+                    } else if (frameSpaceCount < MAX_FRAME_SPACE_CACHE) {
+                        slot = frameSpaceCount++;
+                        frameSpaceProviders[slot] = patch.spaceProvider;
+                        frameSpaceKeys[slot] = patch.spaceKey;
+                        boolean ok = VoxelSpaceRegistry.fillRenderPoseSafe(
+                            patch.spaceProvider, patch.spaceTransform, level, partialTick, frameSpacePoses[slot]
+                        );
+                        frameSpaceValid[slot] = ok;
+                        if (!ok) continue;
+                        pose = frameSpacePoses[slot];
+                        rotScale = frameSpaceRotScale[slot];
+                        buildRotScaleAndHalfBounds(pose, rotScale);
+                        frameSpaceHalfExtX[slot] = 0.5f * (Math.abs(rotScale.m00()) + Math.abs(rotScale.m10()) + Math.abs(rotScale.m20())) + 0.05f;
+                        frameSpaceHalfExtY[slot] = 0.5f * (Math.abs(rotScale.m01()) + Math.abs(rotScale.m11()) + Math.abs(rotScale.m21())) + 0.05f;
+                        frameSpaceHalfExtZ[slot] = 0.5f * (Math.abs(rotScale.m02()) + Math.abs(rotScale.m12()) + Math.abs(rotScale.m22())) + 0.05f;
+                        frameSpaceHalfDiagX[slot] = 0.5f * (rotScale.m00() + rotScale.m10() + rotScale.m20());
+                        frameSpaceHalfDiagY[slot] = 0.5f * (rotScale.m01() + rotScale.m11() + rotScale.m21());
+                        frameSpaceHalfDiagZ[slot] = 0.5f * (rotScale.m02() + rotScale.m12() + rotScale.m22());
+                        halfExtX = frameSpaceHalfExtX[slot];
+                        halfExtY = frameSpaceHalfExtY[slot];
+                        halfExtZ = frameSpaceHalfExtZ[slot];
+                        halfDiagX = frameSpaceHalfDiagX[slot];
+                        halfDiagY = frameSpaceHalfDiagY[slot];
+                        halfDiagZ = frameSpaceHalfDiagZ[slot];
+                    } else {
+                        if (!VoxelSpaceRegistry.fillRenderPoseSafe(
+                            patch.spaceProvider, patch.spaceTransform, level, partialTick, scratchPose)) {
+                            continue;
+                        }
+                        pose = scratchPose;
+                        rotScale = scratchFallbackRotScale;
+                        buildRotScaleAndHalfBounds(pose, rotScale);
+                        halfExtX = 0.5f * (Math.abs(rotScale.m00()) + Math.abs(rotScale.m10()) + Math.abs(rotScale.m20())) + 0.05f;
+                        halfExtY = 0.5f * (Math.abs(rotScale.m01()) + Math.abs(rotScale.m11()) + Math.abs(rotScale.m21())) + 0.05f;
+                        halfExtZ = 0.5f * (Math.abs(rotScale.m02()) + Math.abs(rotScale.m12()) + Math.abs(rotScale.m22())) + 0.05f;
+                        halfDiagX = 0.5f * (rotScale.m00() + rotScale.m10() + rotScale.m20());
+                        halfDiagY = 0.5f * (rotScale.m01() + rotScale.m11() + rotScale.m21());
+                        halfDiagZ = 0.5f * (rotScale.m02() + rotScale.m12() + rotScale.m22());
+                    }
+
+                    // double 精度计算方块局部原点相对相机的世界位移，彻底消除远坐标船厂抖动
+                    double sx = (patch.blockX - pose.localPivotX) * pose.scaleX;
+                    double sy = (patch.blockY - pose.localPivotY) * pose.scaleY;
+                    double sz = (patch.blockZ - pose.localPivotZ) * pose.scaleZ;
+                    double tx = 2.0 * (pose.rotY * sz - pose.rotZ * sy);
+                    double ty = 2.0 * (pose.rotZ * sx - pose.rotX * sz);
+                    double tz = 2.0 * (pose.rotX * sy - pose.rotY * sx);
+                    float dCamX = (float) ((pose.worldPosX - camX) + sx + pose.rotW * tx + (pose.rotY * tz - pose.rotZ * ty));
+                    float dCamY = (float) ((pose.worldPosY - camY) + sy + pose.rotW * ty + (pose.rotZ * tx - pose.rotX * tz));
+                    float dCamZ = (float) ((pose.worldPosZ - camZ) + sz + pose.rotW * tz + (pose.rotX * ty - pose.rotY * tx));
+
+                    float cx = dCamX + halfDiagX;
+                    float cy = dCamY + halfDiagY;
+                    float cz = dCamZ + halfDiagZ;
+                    if (!scratchFrustum.testAab(
+                        cx - halfExtX, cy - halfExtY, cz - halfExtZ,
+                        cx + halfExtX, cy + halfExtY, cz + halfExtZ
+                    )) {
+                        continue;
+                    }
+
+                    // 组合 blockToCam = T(dCam) * R * S，并由 baseMatrix 右乘（PoseStack 约定）
+                    scratchBlockToCam.set(rotScale);
+                    scratchBlockToCam.m30(dCamX).m31(dCamY).m32(dCamZ);
+                    baseMatrix.mul(scratchBlockToCam, scratchPatchMat);
+                    consumer = emitPatchQuads(bufferSource, consumer, scratchPatchMat, data, limit, elapsedSec, 0f, 0f, 0f);
+                }
+            }
+
+            if (write < count) {
+                Arrays.fill(activePatches, write, count, null);
+                activeCount = write;
+            }
+            if (consumer != null) {
+                bufferSource.endBatch(RenderTypeHolder.HEAT_RENDER_TYPE);
+            }
+        } finally {
+            for (int s = 0; s < frameSpaceCount; s++) {
+                frameSpaceProviders[s] = null;
+                frameSpaceKeys[s] = null;
+                frameSpaceValid[s] = false;
             }
         }
+    }
 
-        if (write < count) {
-            Arrays.fill(activePatches, write, count, null);
-            activeCount = write;
+    private void buildRotScaleAndHalfBounds(VoxelSpaceProvider.RenderPose pose, Matrix4f outRotScale) {
+        scratchQuat.set((float) pose.rotX, (float) pose.rotY, (float) pose.rotZ, (float) pose.rotW);
+        outRotScale.rotation(scratchQuat).scale((float) pose.scaleX, (float) pose.scaleY, (float) pose.scaleZ);
+    }
+
+    private @Nullable VertexConsumer emitPatchQuads(
+        MultiBufferSource.BufferSource bufferSource,
+        @Nullable VertexConsumer consumer,
+        Matrix4f matrix,
+        float[] data,
+        int limit,
+        float elapsedSec,
+        float ox, float oy, float oz
+    ) {
+        for (int off = 0; off < limit; off += FLOATS_PER_QUAD) {
+            float temp = VoxelCarveMath.bernoulliCoolingTemp(data[off + 13], data[off + 14], elapsedSec);
+            if (temp <= VoxelCarveMath.VISIBLE_TEMP_CUTOFF) continue;
+            int argb = sampleBlackbodyArgb(temp);
+            int baseA = (argb >>> 24) & 0xFF;
+            if (baseA <= 2) continue;
+
+            if (consumer == null) {
+                consumer = bufferSource.getBuffer(RenderTypeHolder.HEAT_RENDER_TYPE);
+            }
+
+            int baseR = (argb >>> 16) & 0xFF;
+            int baseG = (argb >>> 8) & 0xFF;
+            int baseB = argb & 0xFF;
+            float fw = data[off + 12];
+            if (fw < 0f) fw = 0f;
+            else if (fw > 1f) fw = 1f;
+            int r = (int) (baseR * fw);
+            int g = (int) (baseG * fw);
+            int b = (int) (baseB * fw);
+            consumer.vertex(matrix, ox + data[off],     oy + data[off + 1],  oz + data[off + 2]).color(r, g, b, baseA).endVertex();
+            consumer.vertex(matrix, ox + data[off + 3], oy + data[off + 4],  oz + data[off + 5]).color(r, g, b, baseA).endVertex();
+            consumer.vertex(matrix, ox + data[off + 6], oy + data[off + 7],  oz + data[off + 8]).color(r, g, b, baseA).endVertex();
+            consumer.vertex(matrix, ox + data[off + 9], oy + data[off + 10], oz + data[off + 11]).color(r, g, b, baseA).endVertex();
         }
-        if (consumer != null) {
-            bufferSource.endBatch(RenderTypeHolder.HEAT_RENDER_TYPE);
-        }
+        return consumer;
     }
 
     /**

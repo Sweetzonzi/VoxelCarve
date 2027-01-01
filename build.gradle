@@ -9,8 +9,25 @@ version = mod_version
 group = mod_group_id
 
 repositories {
+    exclusiveContent {
+        forRepository { maven { url = uri('https://maven.valkyrienskies.org') } }
+        filter { includeGroup 'org.valkyrienskies.core' }
+    }
     mavenLocal()
     mavenCentral()
+    maven {
+        name = 'Kotlin for Forge'
+        url = uri('https://thedarkcolour.github.io/KotlinForForge/')
+        content {
+            includeGroup 'thedarkcolour'
+        }
+    }
+    maven {
+        url = uri('https://cursemaven.com')
+        content {
+            includeGroup 'curse.maven'
+        }
+    }
     maven {
         url = 'https://maven.neoforged.net/releases'
     }
@@ -34,13 +51,31 @@ repositories {
     }
 }
 
+def platformMode = providers.gradleProperty('platformTest').orNull
+def testVs = platformMode == 'vs'
+def vsBinary = 'curse.maven:valkyrien-skies-258371:7906689'
+
+sourceSets {
+    platformTest {
+        java {
+            if (testVs) {
+                srcDirs = ['src/platformTest/java']
+            } else {
+                srcDirs = []
+            }
+        }
+        compileClasspath += sourceSets.main.output + sourceSets.main.compileClasspath
+        runtimeClasspath += sourceSets.main.output + sourceSets.main.runtimeClasspath
+    }
+}
+
 base {
     archivesName = "${mod_id}-${minecraft_version}-forge"
 }
 
 java.toolchain.languageVersion = JavaLanguageVersion.of(17)
 
-def gameTestRunDir = layout.buildDirectory.dir('gametest-run')
+def gameTestRunDir = layout.buildDirectory.dir(platformMode == null ? 'gametest-run' : "platform-runs/${platformMode}")
 
 legacyForge {
     version = "${minecraft_version}-${forge_version}"
@@ -66,7 +101,7 @@ legacyForge {
 
         gameTestServer {
             type = "gameTestServer"
-            gameDirectory = project.file('build/gametest-run')
+            gameDirectory = gameTestRunDir.get().asFile
             systemProperty 'forge.enabledGameTestNamespaces', project.mod_id
         }
 
@@ -79,6 +114,9 @@ legacyForge {
     mods {
         "${mod_id}" {
             sourceSet(sourceSets.main)
+            if (testVs) {
+                sourceSet(sourceSets.platformTest)
+            }
         }
     }
 }
@@ -108,6 +146,16 @@ obfuscation.createRemappingConfiguration(configurations.devClientMods)
 dependencies {
     compileOnly 'org.jetbrains:annotations:24.1.0'
     annotationProcessor 'org.spongepowered:mixin:0.8.5:processor'
+
+    // Valkyrien Skies 2 可选兼容（compileOnly，不写入发布 POM，未安装 VS2 时零运行时加载）
+    compileOnly 'org.jetbrains.kotlin:kotlin-stdlib:2.0.0'
+    compileOnly 'org.joml:joml-primitives:1.10.0'
+    compileOnly('org.valkyrienskies.core:api:1.1.0+cf208d8b56') { transitive = false }
+    modCompileOnly(vsBinary) { transitive = false }
+    if (testVs) {
+        modRuntimeOnly(vsBinary) { transitive = false }
+        implementation 'thedarkcolour:kotlinforforge:4.11.0'
+    }
 
     testCompileOnly 'org.jetbrains:annotations:24.1.0'
     testImplementation 'org.junit.jupiter:junit-jupiter:5.10.2'
@@ -170,6 +218,16 @@ def prepareGameTestEnvironment = tasks.register('prepareGameTestEnvironment') {
         File worldDir = new File(runDir, 'world')
         if (worldDir.exists()) {
             worldDir.deleteDir()
+        }
+        if (testVs) {
+            File vsConfig = new File(worldDir, 'serverconfig/valkyrienskies/vs-core-server.toml')
+            vsConfig.parentFile.mkdirs()
+            vsConfig.setText([
+                '["Krunch Konfig"]',
+                'shipLoadFreezeSeconds = 0.0',
+                '["Physics Thread Settings"]',
+                'synchronizePhysics = false'
+            ].join('\n') + '\n', 'UTF-8')
         }
         new File(runDir, 'eula.txt').setText('eula=true\n', 'UTF-8')
         new File(runDir, 'server.properties').setText([

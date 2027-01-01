@@ -1,5 +1,6 @@
 package io.github.sweetzonzi.voxel_carve.client;
 
+import io.github.sweetzonzi.voxel_carve.api.VoxelSpaceProvider;
 import io.github.sweetzonzi.voxel_carve.core.VoxelBitMath;
 import io.github.sweetzonzi.voxel_carve.core.VoxelCarveMath;
 import io.github.sweetzonzi.voxel_carve.core.VoxelDamageSettings;
@@ -11,6 +12,7 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.Arrays;
+import java.util.Objects;
 
 /**
  * 屏幕空间延迟红热着色器的稀疏 GPU 热力数据表（纯 Java 数据结构，无 OpenGL 依赖，可独立单测）。
@@ -18,6 +20,11 @@ import java.util.Arrays;
  * 以开放寻址哈希表（{@value #HASH_SIZE} 槽位）索引最多 {@value #MAX_BLOCKS} 个并发活跃红热方块，
  * 并为微体素雕刻 / 穿孔投影方块按需分配最多 {@value #MAX_MASK_SLOTS} 个 {@code 16×16×16} 位图槽位
  * （纯表面暴露块 {@code SurfaceMark} 不占微体素位图槽位，仅占 64 字节元数据头）。
+ * <p>
+ * 支持按 {@code (VoxelSpaceProvider, spaceKey)} 隔离分槽（槽 {@code 0} 为固定世界地形，槽 {@code 1..31}
+ * 为最多 {@value #MAX_MOVING_SPACES} 个同时活跃发红热的移动子空间），各空间独立维护紧凑包围盒与计数，
+ * 在元数据 {@code flags} 中使用连续位布局编码 {@code maskSlot}（bits {@code 15..26}）与 {@code spaceSlot}
+ * （bits {@code 27..31}），零额外显存占用。
  * <p>
  * 所有时间戳以单调秒数（相对首条记录起点）编码为 {@code float}，配合相对方块原点的局部爆心坐标，
  * 避免大世界坐标与大时间戳下的 32 位浮点精度损失。
@@ -28,6 +35,11 @@ public final class VoxelHeatFieldStore {
 
     /** 最大并发活跃红热方块数量（每块 64 字节元数据头，总计 1 MB）。 */
     public static final int MAX_BLOCKS = 16384;
+
+    /** 空间槽总数（槽 {@code 0} 为固定地形，槽 {@code 1..31} 为移动子空间）。 */
+    public static final int MAX_SPACES = 32;
+    /** 可同时处于活跃红热状态的最大移动子空间数量。 */
+    public static final int MAX_MOVING_SPACES = MAX_SPACES - 1;
 
     /** GPU 开放寻址哈希表槽位数（2 的幂，满载时负载因子 ≤ 50%）。 */
     public static final int HASH_SIZE = 32768;
@@ -52,14 +64,19 @@ public final class VoxelHeatFieldStore {
     public static final int MASK_TEX_WIDTH = MASK_SLOTS_PER_ROW * MASK_TEXELS_PER_SLOT; // 512
     public static final int MASK_TEX_HEIGHT = MAX_MASK_SLOTS / MASK_SLOTS_PER_ROW; // 256
 
-    // flags 位布局（存储在元数据 Texel 0 的 w 分量）
-    static final int FLAG_SURFACE_MASK_BITS = 0x3F;      // bits 0..5: 6-bit Direction.get3DDataValue() 掩码
-    static final int FLAG_RADIUS_SHIFT = 6;              // bits 6..11: 热力特征半径量化值（0..63，步长 0.5m，覆盖 0..31.5m）
+    // flags 连续位布局（存储在元数据 Texel 0 的 w 分量，共 32 位）
+    static final int FLAG_SURFACE_MASK_BITS = 0x3F;              // bits 0..5: 6-bit Direction.get3DDataValue() 掩码
+    static final int FLAG_RADIUS_SHIFT = 6;                      // bits 6..11: 热力特征半径量化值（0..63，步长 0.5m，覆盖 0..31.5m）
     static final int FLAG_RADIUS_MASK = 0x3F << FLAG_RADIUS_SHIFT;
-    static final int FLAG_CARVE_HAS_ORIGIN = 1 << 12;    // bit 12: 微体素热源带径向爆心
-    static final int FLAG_HAS_VOXEL_MASK = 1 << 13;      // bit 13: 已分配 16³ 微体素热力位图槽位
-    static final int FLAG_SURF_HAS_ORIGIN = 1 << 14;     // bit 14: 表面热源带径向爆心
-    static final int FLAG_MASK_SLOT_SHIFT = 16;          // bits 16..31: 位图槽位索引（0..4095）
+    static final int FLAG_CARVE_HAS_ORIGIN = 1 << 12;            // bit 12: 微体素热源带径向爆心
+    static final int FLAG_HAS_VOXEL_MASK = 1 << 13;              // bit 13: 已分配 16³ 微体素热力位图槽位
+    static final int FLAG_SURF_HAS_ORIGIN = 1 << 14;             // bit 14: 表面热源带径向爆心
+    static final int FLAG_MASK_SLOT_SHIFT = 15;                  // bits 15..26: 12-bit 位图槽位索引（0..4095）
+    static final int FLAG_MASK_SLOT_RAW_MASK = 0xFFF;
+    static final int FLAG_MASK_SLOT_MASK = FLAG_MASK_SLOT_RAW_MASK << FLAG_MASK_SLOT_SHIFT;
+    static final int FLAG_SPACE_SLOT_SHIFT = 27;                 // bits 27..31: 5-bit 空间槽索引（0..31）
+    static final int FLAG_SPACE_SLOT_RAW_MASK = 0x1F;
+    static final int FLAG_SPACE_SLOT_MASK = FLAG_SPACE_SLOT_RAW_MASK << FLAG_SPACE_SLOT_SHIFT;
 
     private static final float RADIUS_QUANT_STEP = 0.5f;
     private static final float DEFAULT_RADIAL_EXTENT = 0.85f;
@@ -75,6 +92,7 @@ public final class VoxelHeatFieldStore {
     private final int[] blockY = new int[MAX_BLOCKS];
     private final int[] blockZ = new int[MAX_BLOCKS];
     private final int[] flags = new int[MAX_BLOCKS];
+    private final byte[] entrySpaceSlot = new byte[MAX_BLOCKS];
 
     // 微体素通道（KIND_CARVE / KIND_PROJECTED）
     private final float[] carveHeat = new float[MAX_BLOCKS];
@@ -93,6 +111,21 @@ public final class VoxelHeatFieldStore {
     private final float[] surfOriginLx = new float[MAX_BLOCKS];
     private final float[] surfOriginLy = new float[MAX_BLOCKS];
     private final float[] surfOriginLz = new float[MAX_BLOCKS];
+
+    // 分空间槽表（槽 0 = 普通世界地形，槽 1..31 = 活跃移动子空间）
+    private final @Nullable VoxelSpaceProvider[] spaceProviders = new VoxelSpaceProvider[MAX_SPACES];
+    private final @Nullable Object[] spaceKeys = new Object[MAX_SPACES];
+    private final @Nullable VoxelSpaceProvider.ChunkTransform[] spaceTransforms = new VoxelSpaceProvider.ChunkTransform[MAX_SPACES];
+    private final int[] spaceBlockCounts = new int[MAX_SPACES];
+    private final int[] spaceMinX = new int[MAX_SPACES];
+    private final int[] spaceMinY = new int[MAX_SPACES];
+    private final int[] spaceMinZ = new int[MAX_SPACES];
+    private final int[] spaceMaxX = new int[MAX_SPACES];
+    private final int[] spaceMaxY = new int[MAX_SPACES];
+    private final int[] spaceMaxZ = new int[MAX_SPACES];
+    private final boolean[] spaceBoundsDirty = new boolean[MAX_SPACES];
+    private boolean anySpaceBoundsDirty = false;
+    private int activeNonZeroSpaceCount = 0;
 
     // GPU 16³ 位图槽位池（128 个 uint32 / 槽）
     private final int[] maskPool = new int[MAX_MASK_SLOTS * MASK_INTS_PER_SLOT];
@@ -113,11 +146,8 @@ public final class VoxelHeatFieldStore {
 
     private int activeCount = 0;
     private long epochMs = 0L;
-    private int minX = Integer.MAX_VALUE, minY = Integer.MAX_VALUE, minZ = Integer.MAX_VALUE;
-    private int maxX = Integer.MIN_VALUE, maxY = Integer.MIN_VALUE, maxZ = Integer.MIN_VALUE;
-    private boolean boundsDirty = false;
 
-    // 线程局部/复用临时 64-long 掩码缓冲，避免热路径分配
+    // 复用临时 64-long 掩码缓冲，避免热路径分配
     private final long[] scratchMask = new long[VoxelBitMath.WORD_COUNT];
 
     public VoxelHeatFieldStore() {
@@ -126,10 +156,32 @@ public final class VoxelHeatFieldStore {
         for (int i = MAX_MASK_SLOTS - 1; i >= 0; i--) {
             freeMaskStack[freeMaskTop++] = i;
         }
+        resetAllSpaceBounds();
+    }
+
+    static int unpackMaskSlot(int flagWord) {
+        return (flagWord >>> FLAG_MASK_SLOT_SHIFT) & FLAG_MASK_SLOT_RAW_MASK;
+    }
+
+    static int packMaskSlot(int slot) {
+        return (slot & FLAG_MASK_SLOT_RAW_MASK) << FLAG_MASK_SLOT_SHIFT;
+    }
+
+    static int unpackSpaceSlot(int flagWord) {
+        return (flagWord >>> FLAG_SPACE_SLOT_SHIFT) & FLAG_SPACE_SLOT_RAW_MASK;
+    }
+
+    static int packSpaceSlot(int spaceSlot) {
+        return (spaceSlot & FLAG_SPACE_SLOT_RAW_MASK) << FLAG_SPACE_SLOT_SHIFT;
     }
 
     /**
-     * 按块世界坐标计算 GPU 与 CPU 共用的开放寻址哈希桶索引（与 GLSL {@code hashBlock} 逐位一致）。
+     * 按块世界/存储坐标计算 GPU 与 CPU 共用的开放寻址哈希桶索引（与 GLSL {@code hashBlock} 逐位一致）。
+     *
+     * @param bx 方块 X 坐标
+     * @param by 方块 Y 坐标
+     * @param bz 方块 Z 坐标
+     * @return 哈希桶索引，范围 {@code 0..32767}
      */
     public static int hashBlock(int bx, int by, int bz) {
         int h = (bx * 73856093) ^ (by * 19349663) ^ (bz * 83492791);
@@ -270,7 +322,7 @@ public final class VoxelHeatFieldStore {
         return q << FLAG_RADIUS_SHIFT;
     }
 
-    /** 记录一次微体素雕刻受热（自动计算 6-邻域内壁与外表面唇边位图）。 */
+    /** 记录一次微体素雕刻受热（自动计算 6-邻域内壁与外表面唇边位图，默认归属普通世界地形）。 */
     public void addCarveHeat(
         int bx, int by, int bz,
         long @NotNull [] solid,
@@ -283,7 +335,7 @@ public final class VoxelHeatFieldStore {
         addCarveHeat(bx, by, bz, solid, allHoles, delta, origin, baseHeat, blockTauBase, DEFAULT_RADIAL_EXTENT);
     }
 
-    /** 记录一次微体素雕刻受热（带热力特征半径，使大型弹坑/长激光槽壁保持应有炽热亮度）。 */
+    /** 记录一次微体素雕刻受热（带热力特征半径，默认归属普通世界地形）。 */
     public void addCarveHeat(
         int bx, int by, int bz,
         long @NotNull [] solid,
@@ -294,7 +346,30 @@ public final class VoxelHeatFieldStore {
         float blockTauBase,
         float radialExtent
     ) {
-        addCarveHeatAt(bx, by, bz, solid, allHoles, delta, origin, baseHeat, blockTauBase, radialExtent, System.currentTimeMillis());
+        addCarveHeat(
+            bx, by, bz, solid, allHoles, delta, origin, baseHeat, blockTauBase, radialExtent,
+            null, null, null
+        );
+    }
+
+    /** 记录一次可归属移动子空间的微体素雕刻受热。 */
+    public void addCarveHeat(
+        int bx, int by, int bz,
+        long @NotNull [] solid,
+        long @Nullable [] allHoles,
+        long @NotNull [] delta,
+        @Nullable Vec3 origin,
+        float baseHeat,
+        float blockTauBase,
+        float radialExtent,
+        @Nullable VoxelSpaceProvider spaceProvider,
+        @Nullable Object spaceKey,
+        @Nullable VoxelSpaceProvider.ChunkTransform spaceTransform
+    ) {
+        addCarveHeatAt(
+            bx, by, bz, solid, allHoles, delta, origin, baseHeat, blockTauBase, radialExtent,
+            spaceProvider, spaceKey, spaceTransform, System.currentTimeMillis()
+        );
     }
 
     void addCarveHeatAt(
@@ -307,7 +382,10 @@ public final class VoxelHeatFieldStore {
         float blockTauBase,
         long nowMs
     ) {
-        addCarveHeatAt(bx, by, bz, solid, allHoles, delta, origin, baseHeat, blockTauBase, DEFAULT_RADIAL_EXTENT, nowMs);
+        addCarveHeatAt(
+            bx, by, bz, solid, allHoles, delta, origin, baseHeat, blockTauBase, DEFAULT_RADIAL_EXTENT,
+            null, null, null, nowMs
+        );
     }
 
     void addCarveHeatAt(
@@ -321,13 +399,36 @@ public final class VoxelHeatFieldStore {
         float radialExtent,
         long nowMs
     ) {
+        addCarveHeatAt(
+            bx, by, bz, solid, allHoles, delta, origin, baseHeat, blockTauBase, radialExtent,
+            null, null, null, nowMs
+        );
+    }
+
+    void addCarveHeatAt(
+        int bx, int by, int bz,
+        long @NotNull [] solid,
+        long @Nullable [] allHoles,
+        long @NotNull [] delta,
+        @Nullable Vec3 origin,
+        float baseHeat,
+        float blockTauBase,
+        float radialExtent,
+        @Nullable VoxelSpaceProvider spaceProvider,
+        @Nullable Object spaceKey,
+        @Nullable VoxelSpaceProvider.ChunkTransform spaceTransform,
+        long nowMs
+    ) {
         if (baseHeat <= VoxelCarveMath.VISIBLE_TEMP_CUTOFF || blockTauBase <= 0.001f) return;
         if (VoxelDamageSettings.heatCoolingTimeConstantSeconds() <= 0.001f) return;
         if (!computeCarveHotMask(solid, allHoles, delta, scratchMask)) return;
-        addVoxelMaskHeatAt(bx, by, bz, scratchMask, origin, baseHeat, blockTauBase, radialExtent, nowMs);
+        addVoxelMaskHeatAt(
+            bx, by, bz, scratchMask, origin, baseHeat, blockTauBase, radialExtent,
+            spaceProvider, spaceKey, spaceTransform, nowMs
+        );
     }
 
-    /** 记录一次穿孔邻块暴露面的投影红热。 */
+    /** 记录一次穿孔邻块暴露面的投影红热（默认归属普通世界地形）。 */
     public void addProjectedHeat(
         int nbX, int nbY, int nbZ,
         long @NotNull [] neighborSolid,
@@ -344,7 +445,7 @@ public final class VoxelHeatFieldStore {
         );
     }
 
-    /** 记录一次穿孔邻块暴露面的投影红热（带热力特征半径）。 */
+    /** 记录一次穿孔邻块暴露面的投影红热（带热力特征半径，默认归属普通世界地形）。 */
     public void addProjectedHeat(
         int nbX, int nbY, int nbZ,
         long @NotNull [] neighborSolid,
@@ -356,9 +457,30 @@ public final class VoxelHeatFieldStore {
         float blockTauBase,
         float radialExtent
     ) {
+        addProjectedHeat(
+            nbX, nbY, nbZ, neighborSolid, neighborHoles, sourceDelta, sourceToNeighbor,
+            origin, baseHeat, blockTauBase, radialExtent, null, null, null
+        );
+    }
+
+    /** 记录一次可归属移动子空间的穿孔邻块暴露面投影红热。 */
+    public void addProjectedHeat(
+        int nbX, int nbY, int nbZ,
+        long @NotNull [] neighborSolid,
+        long @Nullable [] neighborHoles,
+        long @NotNull [] sourceDelta,
+        @NotNull Direction sourceToNeighbor,
+        @Nullable Vec3 origin,
+        float baseHeat,
+        float blockTauBase,
+        float radialExtent,
+        @Nullable VoxelSpaceProvider spaceProvider,
+        @Nullable Object spaceKey,
+        @Nullable VoxelSpaceProvider.ChunkTransform spaceTransform
+    ) {
         addProjectedHeatAt(
             nbX, nbY, nbZ, neighborSolid, neighborHoles, sourceDelta, sourceToNeighbor,
-            origin, baseHeat, blockTauBase, radialExtent, System.currentTimeMillis()
+            origin, baseHeat, blockTauBase, radialExtent, spaceProvider, spaceKey, spaceTransform, System.currentTimeMillis()
         );
     }
 
@@ -372,15 +494,21 @@ public final class VoxelHeatFieldStore {
         float baseHeat,
         float blockTauBase,
         float radialExtent,
+        @Nullable VoxelSpaceProvider spaceProvider,
+        @Nullable Object spaceKey,
+        @Nullable VoxelSpaceProvider.ChunkTransform spaceTransform,
         long nowMs
     ) {
         if (baseHeat <= VoxelCarveMath.VISIBLE_TEMP_CUTOFF || blockTauBase <= 0.001f) return;
         if (VoxelDamageSettings.heatCoolingTimeConstantSeconds() <= 0.001f) return;
         if (!computeProjectedHotMask(neighborSolid, neighborHoles, sourceDelta, sourceToNeighbor, scratchMask)) return;
-        addVoxelMaskHeatAt(nbX, nbY, nbZ, scratchMask, origin, baseHeat, blockTauBase, radialExtent, nowMs);
+        addVoxelMaskHeatAt(
+            nbX, nbY, nbZ, scratchMask, origin, baseHeat, blockTauBase, radialExtent,
+            spaceProvider, spaceKey, spaceTransform, nowMs
+        );
     }
 
-    /** 记录一次邻块崩毁/爆炸清空产生的整块暴露面红热（零微体素位图槽占用）。 */
+    /** 记录一次邻块崩毁/爆炸清空产生的整块暴露面红热（零微体素位图槽占用，默认归属普通世界地形）。 */
     public void addSurfaceHeat(
         int bx, int by, int bz,
         int faceMask,
@@ -391,7 +519,7 @@ public final class VoxelHeatFieldStore {
         addSurfaceHeat(bx, by, bz, faceMask, origin, baseHeat, blockTauBase, DEFAULT_RADIAL_EXTENT);
     }
 
-    /** 记录一次邻块崩毁/爆炸清空产生的整块暴露面红热（带热力特征半径）。 */
+    /** 记录一次整块暴露面红热（带热力特征半径，默认归属普通世界地形）。 */
     public void addSurfaceHeat(
         int bx, int by, int bz,
         int faceMask,
@@ -400,7 +528,25 @@ public final class VoxelHeatFieldStore {
         float blockTauBase,
         float radialExtent
     ) {
-        addSurfaceHeatAt(bx, by, bz, faceMask, origin, baseHeat, blockTauBase, radialExtent, System.currentTimeMillis());
+        addSurfaceHeat(bx, by, bz, faceMask, origin, baseHeat, blockTauBase, radialExtent, null, null, null);
+    }
+
+    /** 记录一次可归属移动子空间的整块暴露面红热。 */
+    public void addSurfaceHeat(
+        int bx, int by, int bz,
+        int faceMask,
+        @Nullable Vec3 origin,
+        float baseHeat,
+        float blockTauBase,
+        float radialExtent,
+        @Nullable VoxelSpaceProvider spaceProvider,
+        @Nullable Object spaceKey,
+        @Nullable VoxelSpaceProvider.ChunkTransform spaceTransform
+    ) {
+        addSurfaceHeatAt(
+            bx, by, bz, faceMask, origin, baseHeat, blockTauBase, radialExtent,
+            spaceProvider, spaceKey, spaceTransform, System.currentTimeMillis()
+        );
     }
 
     void addSurfaceHeatAt(
@@ -411,7 +557,10 @@ public final class VoxelHeatFieldStore {
         float blockTauBase,
         long nowMs
     ) {
-        addSurfaceHeatAt(bx, by, bz, faceMask, origin, baseHeat, blockTauBase, DEFAULT_RADIAL_EXTENT, nowMs);
+        addSurfaceHeatAt(
+            bx, by, bz, faceMask, origin, baseHeat, blockTauBase, DEFAULT_RADIAL_EXTENT,
+            null, null, null, nowMs
+        );
     }
 
     void addSurfaceHeatAt(
@@ -423,16 +572,41 @@ public final class VoxelHeatFieldStore {
         float radialExtent,
         long nowMs
     ) {
+        addSurfaceHeatAt(
+            bx, by, bz, faceMask, origin, baseHeat, blockTauBase, radialExtent,
+            null, null, null, nowMs
+        );
+    }
+
+    void addSurfaceHeatAt(
+        int bx, int by, int bz,
+        int faceMask,
+        @Nullable Vec3 origin,
+        float baseHeat,
+        float blockTauBase,
+        float radialExtent,
+        @Nullable VoxelSpaceProvider spaceProvider,
+        @Nullable Object spaceKey,
+        @Nullable VoxelSpaceProvider.ChunkTransform spaceTransform,
+        long nowMs
+    ) {
         int cleanMask = faceMask & FLAG_SURFACE_MASK_BITS;
         if (cleanMask == 0 || baseHeat <= VoxelCarveMath.VISIBLE_TEMP_CUTOFF || blockTauBase <= 0.001f) return;
         if (VoxelDamageSettings.heatCoolingTimeConstantSeconds() <= 0.001f) return;
 
         ensureEpoch(nowMs);
-        int idx = getOrCreateEntry(bx, by, bz, nowMs);
+        int targetSpaceSlot = findOrReserveSpaceSlot(spaceProvider, spaceKey, spaceTransform, nowMs);
+        if (targetSpaceSlot < 0) return;
+
+        float baseNewHeat = Math.min(1.0f, baseHeat);
+        float baseNewInvTau = 1.0f / blockTauBase;
+        if (computeConservativeLifetimeMs(baseNewHeat, baseNewInvTau) <= 0L) return;
+
+        int idx = getOrCreateEntry(bx, by, bz, targetSpaceSlot, spaceProvider, spaceKey, spaceTransform, nowMs);
         if (idx < 0) return;
 
-        float newHeat = Math.min(1.0f, baseHeat);
-        float newInvTau = 1.0f / blockTauBase;
+        float newHeat = baseNewHeat;
+        float newInvTau = baseNewInvTau;
         int prevFlags = flags[idx];
         int prevSurfMask = prevFlags & FLAG_SURFACE_MASK_BITS;
 
@@ -466,7 +640,10 @@ public final class VoxelHeatFieldStore {
         int prevRadQ = (prevFlags & FLAG_RADIUS_MASK) >>> FLAG_RADIUS_SHIFT;
         int newRadQ = packRadiusBits(radialExtent) >>> FLAG_RADIUS_SHIFT;
         int mergedRadBits = Math.max(prevRadQ, newRadQ) << FLAG_RADIUS_SHIFT;
-        int nextFlags = (prevFlags & ~(FLAG_SURF_HAS_ORIGIN | FLAG_RADIUS_MASK)) | cleanMask | mergedRadBits;
+        int nextFlags = (prevFlags & ~(FLAG_SURF_HAS_ORIGIN | FLAG_RADIUS_MASK | FLAG_SPACE_SLOT_MASK))
+            | cleanMask
+            | mergedRadBits
+            | packSpaceSlot(targetSpaceSlot);
         if (origin != null) {
             nextFlags |= FLAG_SURF_HAS_ORIGIN;
             surfOriginLx[idx] = (float) (origin.x - bx);
@@ -492,9 +669,20 @@ public final class VoxelHeatFieldStore {
         float baseHeat,
         float blockTauBase,
         float radialExtent,
+        @Nullable VoxelSpaceProvider spaceProvider,
+        @Nullable Object spaceKey,
+        @Nullable VoxelSpaceProvider.ChunkTransform spaceTransform,
         long nowMs
     ) {
         ensureEpoch(nowMs);
+        // 先确认空间槽可用再触发位图槽回收，避免空间满载拒绝时误淘汰无辜方块的位图槽
+        int targetSpaceSlot = findOrReserveSpaceSlot(spaceProvider, spaceKey, spaceTransform, nowMs);
+        if (targetSpaceSlot < 0) return;
+
+        float baseNewHeat = Math.min(1.0f, baseHeat);
+        float baseNewInvTau = 1.0f / blockTauBase;
+        if (computeConservativeLifetimeMs(baseNewHeat, baseNewInvTau) <= 0L) return;
+
         int existingIdx = posToSlot.get(BlockPos.asLong(bx, by, bz));
         boolean needsNewMask = existingIdx < 0 || (flags[existingIdx] & FLAG_HAS_VOXEL_MASK) == 0;
         if (needsNewMask && freeMaskTop == 0) {
@@ -503,17 +691,17 @@ public final class VoxelHeatFieldStore {
                 recycleOneMaskSlot();
             }
         }
-        int idx = getOrCreateEntry(bx, by, bz, nowMs);
+        int idx = getOrCreateEntry(bx, by, bz, targetSpaceSlot, spaceProvider, spaceKey, spaceTransform, nowMs);
         if (idx < 0) return;
 
-        float newHeat = Math.min(1.0f, baseHeat);
-        float newInvTau = 1.0f / blockTauBase;
+        float newHeat = baseNewHeat;
+        float newInvTau = baseNewInvTau;
         int prevFlags = flags[idx];
         boolean hadMask = (prevFlags & FLAG_HAS_VOXEL_MASK) != 0;
         int slot;
 
         if (hadMask && carveExpireMs[idx] > nowMs) {
-            slot = (prevFlags >>> FLAG_MASK_SLOT_SHIFT) & 0xFFFF;
+            slot = unpackMaskSlot(prevFlags);
             long elapsed = Math.max(0L, nowMs - carveSpawnMs[idx]);
             float residual = VoxelCarveMath.bernoulliCoolingTemp(carveHeat[idx], carveInvTau[idx], elapsed * 0.001f);
             if (residual > VoxelCarveMath.VISIBLE_TEMP_CUTOFF) {
@@ -525,7 +713,7 @@ public final class VoxelHeatFieldStore {
             }
             orIntoMaskSlot(slot, hotMask64);
         } else {
-            slot = hadMask ? ((prevFlags >>> FLAG_MASK_SLOT_SHIFT) & 0xFFFF) : allocateMaskSlot(idx);
+            slot = hadMask ? unpackMaskSlot(prevFlags) : allocateMaskSlot(idx);
             if (slot < 0) return;
             writeMaskSlot(slot, hotMask64);
         }
@@ -536,10 +724,12 @@ public final class VoxelHeatFieldStore {
         int prevRadQ = (prevFlags & FLAG_RADIUS_MASK) >>> FLAG_RADIUS_SHIFT;
         int newRadQ = packRadiusBits(radialExtent) >>> FLAG_RADIUS_SHIFT;
         int mergedRadBits = Math.max(prevRadQ, newRadQ) << FLAG_RADIUS_SHIFT;
-        int nextFlags = (prevFlags & ~(FLAG_CARVE_HAS_ORIGIN | FLAG_HAS_VOXEL_MASK | FLAG_RADIUS_MASK | 0xFFFF0000))
+        int nextFlags = (prevFlags & ~(FLAG_CARVE_HAS_ORIGIN | FLAG_HAS_VOXEL_MASK | FLAG_RADIUS_MASK
+            | FLAG_MASK_SLOT_MASK | FLAG_SPACE_SLOT_MASK))
             | FLAG_HAS_VOXEL_MASK
             | mergedRadBits
-            | (slot << FLAG_MASK_SLOT_SHIFT);
+            | packMaskSlot(slot)
+            | packSpaceSlot(targetSpaceSlot);
         if (origin != null) {
             nextFlags |= FLAG_CARVE_HAS_ORIGIN;
             carveOriginLx[idx] = (float) (origin.x - bx);
@@ -567,7 +757,7 @@ public final class VoxelHeatFieldStore {
         if (idx < 0) return;
         int f = flags[idx];
         if ((f & FLAG_HAS_VOXEL_MASK) == 0) return;
-        int slot = (f >>> FLAG_MASK_SLOT_SHIFT) & 0xFFFF;
+        int slot = unpackMaskSlot(f);
         int base = slot * MASK_INTS_PER_SLOT;
         boolean anyLeft = false;
         for (int w = 0; w < VoxelBitMath.WORD_COUNT; w++) {
@@ -582,7 +772,7 @@ public final class VoxelHeatFieldStore {
             markMaskDirty(slot);
         } else {
             releaseMaskSlot(slot);
-            flags[idx] = f & ~(FLAG_HAS_VOXEL_MASK | 0xFFFF0000);
+            flags[idx] = f & ~(FLAG_HAS_VOXEL_MASK | FLAG_MASK_SLOT_MASK);
             carveHeat[idx] = 0f;
             carveExpireMs[idx] = 0L;
             if ((flags[idx] & FLAG_SURFACE_MASK_BITS) == 0) {
@@ -602,13 +792,31 @@ public final class VoxelHeatFieldStore {
         }
     }
 
-    /** 清空全部活跃红热条目并重置脏状态。 */
+    /**
+     * 清理指定区块内全部活跃红热条目（含纯热未焦痕或邻块投影条目），供区块卸载/子空间离场瞬间回收槽位。
+     *
+     * @param chunkX 区块 X 坐标
+     * @param chunkZ 区块 Z 坐标
+     */
+    public void removeChunk(int chunkX, int chunkZ) {
+        if (activeCount == 0) return;
+        int i = 0;
+        while (i < activeCount) {
+            if ((blockX[i] >> 4) == chunkX && (blockZ[i] >> 4) == chunkZ) {
+                removeEntryAt(i);
+            } else {
+                i++;
+            }
+        }
+    }
+
+    /** 清空全部活跃红热条目、分空间槽位引用并重置脏状态。 */
     public void clear() {
-        if (activeCount == 0 && epochMs == 0L) return;
+        if (activeCount == 0 && epochMs == 0L && activeNonZeroSpaceCount == 0) return;
         for (int i = 0; i < activeCount; i++) {
             int f = flags[i];
             if ((f & FLAG_HAS_VOXEL_MASK) != 0) {
-                int slot = (f >>> FLAG_MASK_SLOT_SHIFT) & 0xFFFF;
+                int slot = unpackMaskSlot(f);
                 maskOwnerEntry[slot] = -1;
             }
         }
@@ -618,10 +826,13 @@ public final class VoxelHeatFieldStore {
         for (int i = MAX_MASK_SLOTS - 1; i >= 0; i--) {
             freeMaskStack[freeMaskTop++] = i;
         }
+        Arrays.fill(spaceProviders, null);
+        Arrays.fill(spaceKeys, null);
+        Arrays.fill(spaceTransforms, null);
+        Arrays.fill(spaceBlockCounts, 0);
+        activeNonZeroSpaceCount = 0;
+        resetAllSpaceBounds();
         epochMs = 0L;
-        minX = minY = minZ = Integer.MAX_VALUE;
-        maxX = maxY = maxZ = Integer.MIN_VALUE;
-        boundsDirty = false;
         hashDirty = true;
         anyMetaDirty = false;
         anyMaskDirty = false;
@@ -643,9 +854,9 @@ public final class VoxelHeatFieldStore {
                 continue;
             }
             if (!carveAlive && (flags[i] & FLAG_HAS_VOXEL_MASK) != 0) {
-                int slot = (flags[i] >>> FLAG_MASK_SLOT_SHIFT) & 0xFFFF;
+                int slot = unpackMaskSlot(flags[i]);
                 releaseMaskSlot(slot);
-                flags[i] &= ~(FLAG_HAS_VOXEL_MASK | 0xFFFF0000);
+                flags[i] &= ~(FLAG_HAS_VOXEL_MASK | FLAG_MASK_SLOT_MASK);
                 carveHeat[i] = 0f;
                 carveExpireMs[i] = 0L;
                 markMetaDirty(i);
@@ -664,9 +875,34 @@ public final class VoxelHeatFieldStore {
         return activeCount;
     }
 
-    /** 返回当前活跃红热方块数量（{@code 0..16384}）。 */
+    /** 返回当前活跃红热方块总数量（{@code 0..16384}）。 */
     public int activeBlockCount() {
         return activeCount;
+    }
+
+    /** 返回当前处于活跃红热状态的非 0 移动子空间数量（{@code 0..31}）。 */
+    public int activeMovingSpaceCount() {
+        return activeNonZeroSpaceCount;
+    }
+
+    /** 返回指定空间槽（{@code 0..31}）内的活跃红热方块数量。 */
+    public int spaceBlockCount(int spaceSlot) {
+        return spaceBlockCounts[spaceSlot];
+    }
+
+    /** 返回指定非 0 空间槽的归属提供者（空闲槽或槽 0 返回 {@code null}）。 */
+    public @Nullable VoxelSpaceProvider spaceProvider(int spaceSlot) {
+        return spaceProviders[spaceSlot];
+    }
+
+    /** 返回指定非 0 空间槽的子空间身份键（空闲槽或槽 0 返回 {@code null}）。 */
+    public @Nullable Object spaceKey(int spaceSlot) {
+        return spaceKeys[spaceSlot];
+    }
+
+    /** 返回指定非 0 空间槽的变换句柄（空闲槽或槽 0 返回 {@code null}）。 */
+    public @Nullable VoxelSpaceProvider.ChunkTransform spaceTransform(int spaceSlot) {
+        return spaceTransforms[spaceSlot];
     }
 
     /** 返回当前已分配的 16³ 微体素位图槽数量（{@code 0..4096}）。 */
@@ -683,6 +919,7 @@ public final class VoxelHeatFieldStore {
     public int entryBlockX(int idx) { return blockX[idx]; }
     public int entryBlockY(int idx) { return blockY[idx]; }
     public int entryBlockZ(int idx) { return blockZ[idx]; }
+    public int entrySpaceSlot(int idx) { return entrySpaceSlot[idx] & 0xFF; }
 
     /** 计算指定条目在时刻 {@code nowMs} 时的代表温度（用于客户端余烟粒子触发）。 */
     public float representativeTempAt(int idx, long nowMs) {
@@ -722,7 +959,7 @@ public final class VoxelHeatFieldStore {
     boolean isHotVoxelSet(int bx, int by, int bz, int lx, int ly, int lz) {
         int idx = posToSlot.get(BlockPos.asLong(bx, by, bz));
         if (idx < 0 || (flags[idx] & FLAG_HAS_VOXEL_MASK) == 0) return false;
-        int slot = (flags[idx] >>> FLAG_MASK_SLOT_SHIFT) & 0xFFFF;
+        int slot = unpackMaskSlot(flags[idx]);
         int vIdx = VoxelBitMath.index(lx, ly, lz);
         int word32 = vIdx >>> 5;
         return ((maskPool[slot * MASK_INTS_PER_SLOT + word32] >>> (vIdx & 31)) & 1) != 0;
@@ -742,37 +979,60 @@ public final class VoxelHeatFieldStore {
         return ((flags[idx] & FLAG_RADIUS_MASK) >>> FLAG_RADIUS_SHIFT) * RADIUS_QUANT_STEP;
     }
 
-    /** 刷新紧凑包围盒，供着色器做像素级 AABB 早退。 */
-    public void ensureBounds() {
-        if (!boundsDirty) return;
-        if (activeCount == 0) {
-            minX = minY = minZ = Integer.MAX_VALUE;
-            maxX = maxY = maxZ = Integer.MIN_VALUE;
-            boundsDirty = false;
-            return;
-        }
-        int x0 = Integer.MAX_VALUE, y0 = Integer.MAX_VALUE, z0 = Integer.MAX_VALUE;
-        int x1 = Integer.MIN_VALUE, y1 = Integer.MIN_VALUE, z1 = Integer.MIN_VALUE;
-        for (int i = 0; i < activeCount; i++) {
-            int x = blockX[i], y = blockY[i], z = blockZ[i];
-            if (x < x0) x0 = x;
-            if (x > x1) x1 = x;
-            if (y < y0) y0 = y;
-            if (y > y1) y1 = y;
-            if (z < z0) z0 = z;
-            if (z > z1) z1 = z;
-        }
-        minX = x0; minY = y0; minZ = z0;
-        maxX = x1; maxY = y1; maxZ = z1;
-        boundsDirty = false;
+    /** 按坐标查询所属空间槽（未命中返回 {@code -1}，供测试校验）。 */
+    int spaceSlotOfBlock(int bx, int by, int bz) {
+        int idx = posToSlot.get(BlockPos.asLong(bx, by, bz));
+        return idx < 0 ? -1 : (entrySpaceSlot[idx] & 0xFF);
     }
 
-    public int boundsMinX() { ensureBounds(); return minX; }
-    public int boundsMinY() { ensureBounds(); return minY; }
-    public int boundsMinZ() { ensureBounds(); return minZ; }
-    public int boundsMaxX() { ensureBounds(); return maxX; }
-    public int boundsMaxY() { ensureBounds(); return maxY; }
-    public int boundsMaxZ() { ensureBounds(); return maxZ; }
+    /** 按坐标查询 GPU {@code flags} 中打包的空间槽（未命中返回 {@code -1}，供测试校验）。 */
+    int packedSpaceSlotOfBlock(int bx, int by, int bz) {
+        int idx = posToSlot.get(BlockPos.asLong(bx, by, bz));
+        return idx < 0 ? -1 : unpackSpaceSlot(flags[idx]);
+    }
+
+    /** 单遍刷新全部脏空间槽的紧凑包围盒，供着色器做像素级 AABB 早退与 Scissor 裁剪。 */
+    public void ensureAllDirtySpaceBounds() {
+        if (!anySpaceBoundsDirty) return;
+        for (int s = 0; s < MAX_SPACES; s++) {
+            if (spaceBoundsDirty[s]) {
+                spaceMinX[s] = spaceMinY[s] = spaceMinZ[s] = Integer.MAX_VALUE;
+                spaceMaxX[s] = spaceMaxY[s] = spaceMaxZ[s] = Integer.MIN_VALUE;
+            }
+        }
+        for (int i = 0; i < activeCount; i++) {
+            int s = entrySpaceSlot[i] & 0xFF;
+            if (!spaceBoundsDirty[s]) continue;
+            int x = blockX[i], y = blockY[i], z = blockZ[i];
+            if (x < spaceMinX[s]) spaceMinX[s] = x;
+            if (x > spaceMaxX[s]) spaceMaxX[s] = x;
+            if (y < spaceMinY[s]) spaceMinY[s] = y;
+            if (y > spaceMaxY[s]) spaceMaxY[s] = y;
+            if (z < spaceMinZ[s]) spaceMinZ[s] = z;
+            if (z > spaceMaxZ[s]) spaceMaxZ[s] = z;
+        }
+        Arrays.fill(spaceBoundsDirty, false);
+        anySpaceBoundsDirty = false;
+    }
+
+    /** 刷新槽 0（普通世界地形）及全部脏空间槽的紧凑包围盒。 */
+    public void ensureBounds() {
+        ensureAllDirtySpaceBounds();
+    }
+
+    public int boundsMinX() { ensureAllDirtySpaceBounds(); return spaceMinX[0]; }
+    public int boundsMinY() { ensureAllDirtySpaceBounds(); return spaceMinY[0]; }
+    public int boundsMinZ() { ensureAllDirtySpaceBounds(); return spaceMinZ[0]; }
+    public int boundsMaxX() { ensureAllDirtySpaceBounds(); return spaceMaxX[0]; }
+    public int boundsMaxY() { ensureAllDirtySpaceBounds(); return spaceMaxY[0]; }
+    public int boundsMaxZ() { ensureAllDirtySpaceBounds(); return spaceMaxZ[0]; }
+
+    public int spaceBoundsMinX(int spaceSlot) { ensureAllDirtySpaceBounds(); return spaceMinX[spaceSlot]; }
+    public int spaceBoundsMinY(int spaceSlot) { ensureAllDirtySpaceBounds(); return spaceMinY[spaceSlot]; }
+    public int spaceBoundsMinZ(int spaceSlot) { ensureAllDirtySpaceBounds(); return spaceMinZ[spaceSlot]; }
+    public int spaceBoundsMaxX(int spaceSlot) { ensureAllDirtySpaceBounds(); return spaceMaxX[spaceSlot]; }
+    public int spaceBoundsMaxY(int spaceSlot) { ensureAllDirtySpaceBounds(); return spaceMaxY[spaceSlot]; }
+    public int spaceBoundsMaxZ(int spaceSlot) { ensureAllDirtySpaceBounds(); return spaceMaxZ[spaceSlot]; }
 
     /** 按需重建 GPU 开放寻址哈希表，返回哈希表缓冲。 */
     public int @NotNull [] rebuildGpuHashTableIfDirty() {
@@ -841,21 +1101,140 @@ public final class VoxelHeatFieldStore {
         fullUploadRequired = true;
     }
 
-    // ==================== 内部条目与槽位管理 ====================
+    // ==================== 内部空间槽、条目与位图池管理 ====================
+
+    private void resetAllSpaceBounds() {
+        Arrays.fill(spaceMinX, Integer.MAX_VALUE);
+        Arrays.fill(spaceMinY, Integer.MAX_VALUE);
+        Arrays.fill(spaceMinZ, Integer.MAX_VALUE);
+        Arrays.fill(spaceMaxX, Integer.MIN_VALUE);
+        Arrays.fill(spaceMaxY, Integer.MIN_VALUE);
+        Arrays.fill(spaceMaxZ, Integer.MIN_VALUE);
+        Arrays.fill(spaceBoundsDirty, false);
+        anySpaceBoundsDirty = false;
+    }
+
+    private int findOrReserveSpaceSlot(
+        @Nullable VoxelSpaceProvider provider,
+        @Nullable Object key,
+        @Nullable VoxelSpaceProvider.ChunkTransform transform,
+        long nowMs
+    ) {
+        if (provider == null || key == null || transform == null) {
+            return 0;
+        }
+        int slot = findExistingOrFreeSpaceSlot(provider, key);
+        if (slot > 0) {
+            return slot;
+        }
+        // 31 个非 0 槽满时先清理一次已冷却过期条目，避免僵尸槽拒绝新子空间
+        purgeExpired(nowMs);
+        return findExistingOrFreeSpaceSlot(provider, key);
+    }
+
+    private int findExistingOrFreeSpaceSlot(@NotNull VoxelSpaceProvider provider, @NotNull Object key) {
+        int freeSlot = -1;
+        for (int s = 1; s < MAX_SPACES; s++) {
+            if (spaceBlockCounts[s] > 0) {
+                if (spaceProviders[s] == provider && Objects.equals(spaceKeys[s], key)) {
+                    return s;
+                }
+            } else if (freeSlot < 0) {
+                freeSlot = s;
+            }
+        }
+        return freeSlot;
+    }
+
+    private void attachBlockToSpace(
+        int spaceSlot, int bx, int by, int bz,
+        @Nullable VoxelSpaceProvider provider,
+        @Nullable Object key,
+        @Nullable VoxelSpaceProvider.ChunkTransform transform
+    ) {
+        int prevCount = spaceBlockCounts[spaceSlot];
+        spaceBlockCounts[spaceSlot] = prevCount + 1;
+        if (prevCount == 0) {
+            if (spaceSlot != 0) {
+                spaceProviders[spaceSlot] = provider;
+                spaceKeys[spaceSlot] = key;
+                spaceTransforms[spaceSlot] = transform;
+                activeNonZeroSpaceCount++;
+            }
+            spaceMinX[spaceSlot] = spaceMaxX[spaceSlot] = bx;
+            spaceMinY[spaceSlot] = spaceMaxY[spaceSlot] = by;
+            spaceMinZ[spaceSlot] = spaceMaxZ[spaceSlot] = bz;
+            spaceBoundsDirty[spaceSlot] = false;
+        } else {
+            if (spaceSlot != 0 && transform != null) {
+                spaceTransforms[spaceSlot] = transform;
+            }
+            if (!spaceBoundsDirty[spaceSlot]) {
+                if (bx < spaceMinX[spaceSlot]) spaceMinX[spaceSlot] = bx;
+                if (bx > spaceMaxX[spaceSlot]) spaceMaxX[spaceSlot] = bx;
+                if (by < spaceMinY[spaceSlot]) spaceMinY[spaceSlot] = by;
+                if (by > spaceMaxY[spaceSlot]) spaceMaxY[spaceSlot] = by;
+                if (bz < spaceMinZ[spaceSlot]) spaceMinZ[spaceSlot] = bz;
+                if (bz > spaceMaxZ[spaceSlot]) spaceMaxZ[spaceSlot] = bz;
+            }
+        }
+    }
+
+    private void detachBlockFromSpace(int spaceSlot, int bx, int by, int bz) {
+        int nextCount = spaceBlockCounts[spaceSlot] - 1;
+        spaceBlockCounts[spaceSlot] = nextCount;
+        if (nextCount <= 0) {
+            spaceBlockCounts[spaceSlot] = 0;
+            spaceMinX[spaceSlot] = spaceMinY[spaceSlot] = spaceMinZ[spaceSlot] = Integer.MAX_VALUE;
+            spaceMaxX[spaceSlot] = spaceMaxY[spaceSlot] = spaceMaxZ[spaceSlot] = Integer.MIN_VALUE;
+            spaceBoundsDirty[spaceSlot] = false;
+            if (spaceSlot != 0) {
+                spaceProviders[spaceSlot] = null;
+                spaceKeys[spaceSlot] = null;
+                spaceTransforms[spaceSlot] = null;
+                activeNonZeroSpaceCount--;
+            }
+        } else if (!spaceBoundsDirty[spaceSlot]) {
+            if (bx == spaceMinX[spaceSlot] || bx == spaceMaxX[spaceSlot]
+                || by == spaceMinY[spaceSlot] || by == spaceMaxY[spaceSlot]
+                || bz == spaceMinZ[spaceSlot] || bz == spaceMaxZ[spaceSlot]) {
+                spaceBoundsDirty[spaceSlot] = true;
+                anySpaceBoundsDirty = true;
+            }
+        }
+    }
 
     private void ensureEpoch(long nowMs) {
-        if (epochMs == 0L || nowMs - epochMs > 3_600_000L && activeCount == 0) {
+        if (epochMs == 0L || (nowMs - epochMs > 3_600_000L && activeCount == 0)) {
             epochMs = nowMs;
         }
     }
 
-    private int getOrCreateEntry(int bx, int by, int bz, long nowMs) {
-        long key = BlockPos.asLong(bx, by, bz);
-        int existing = posToSlot.get(key);
-        if (existing >= 0) return existing;
+    private int getOrCreateEntry(
+        int bx, int by, int bz,
+        int targetSpaceSlot,
+        @Nullable VoxelSpaceProvider provider,
+        @Nullable Object key,
+        @Nullable VoxelSpaceProvider.ChunkTransform transform,
+        long nowMs
+    ) {
+        long posKey = BlockPos.asLong(bx, by, bz);
+        int existing = posToSlot.get(posKey);
+        if (existing >= 0) {
+            int oldSlot = entrySpaceSlot[existing] & 0xFF;
+            if (oldSlot != targetSpaceSlot) {
+                detachBlockFromSpace(oldSlot, bx, by, bz);
+                attachBlockToSpace(targetSpaceSlot, bx, by, bz, provider, key, transform);
+                entrySpaceSlot[existing] = (byte) targetSpaceSlot;
+                flags[existing] = (flags[existing] & ~FLAG_SPACE_SLOT_MASK) | packSpaceSlot(targetSpaceSlot);
+                markMetaDirty(existing);
+            } else if (targetSpaceSlot != 0 && transform != null) {
+                spaceTransforms[targetSpaceSlot] = transform;
+            }
+            return existing;
+        }
 
         if (activeCount >= MAX_BLOCKS) {
-            // 优先清理过期条目；若仍满，按最临近过期者淘汰（O(1) 近似或快速扫描）
             purgeExpired(nowMs);
             if (activeCount >= MAX_BLOCKS) {
                 int victim = findEarliestExpiringEntry();
@@ -867,7 +1246,8 @@ public final class VoxelHeatFieldStore {
         blockX[idx] = bx;
         blockY[idx] = by;
         blockZ[idx] = bz;
-        flags[idx] = 0;
+        flags[idx] = packSpaceSlot(targetSpaceSlot);
+        entrySpaceSlot[idx] = (byte) targetSpaceSlot;
         carveHeat[idx] = 0f;
         carveInvTau[idx] = 0f;
         carveSpawnMs[idx] = nowMs;
@@ -883,27 +1263,26 @@ public final class VoxelHeatFieldStore {
         surfOriginLy[idx] = 0.5f;
         surfOriginLz[idx] = 0.5f;
 
-        posToSlot.put(key, idx);
-        if (!boundsDirty) {
-            if (bx < minX) minX = bx;
-            if (bx > maxX) maxX = bx;
-            if (by < minY) minY = by;
-            if (by > maxY) maxY = by;
-            if (bz < minZ) minZ = bz;
-            if (bz > maxZ) maxZ = bz;
-        }
+        posToSlot.put(posKey, idx);
+        attachBlockToSpace(targetSpaceSlot, bx, by, bz, provider, key, transform);
         hashDirty = true;
         markMetaDirty(idx);
         return idx;
     }
 
     private void removeEntryAt(int idx) {
-        long removedKey = BlockPos.asLong(blockX[idx], blockY[idx], blockZ[idx]);
+        int rx = blockX[idx];
+        int ry = blockY[idx];
+        int rz = blockZ[idx];
+        int removedSpaceSlot = entrySpaceSlot[idx] & 0xFF;
+
+        long removedKey = BlockPos.asLong(rx, ry, rz);
         posToSlot.remove(removedKey);
+        detachBlockFromSpace(removedSpaceSlot, rx, ry, rz);
 
         int f = flags[idx];
         if ((f & FLAG_HAS_VOXEL_MASK) != 0) {
-            releaseMaskSlot((f >>> FLAG_MASK_SLOT_SHIFT) & 0xFFFF);
+            releaseMaskSlot(unpackMaskSlot(f));
         }
 
         int last = --activeCount;
@@ -912,6 +1291,7 @@ public final class VoxelHeatFieldStore {
             blockY[idx] = blockY[last];
             blockZ[idx] = blockZ[last];
             flags[idx] = flags[last];
+            entrySpaceSlot[idx] = entrySpaceSlot[last];
             carveHeat[idx] = carveHeat[last];
             carveInvTau[idx] = carveInvTau[last];
             carveSpawnMs[idx] = carveSpawnMs[last];
@@ -930,13 +1310,12 @@ public final class VoxelHeatFieldStore {
             long movedKey = BlockPos.asLong(blockX[idx], blockY[idx], blockZ[idx]);
             posToSlot.put(movedKey, idx);
             if ((flags[idx] & FLAG_HAS_VOXEL_MASK) != 0) {
-                int movedSlot = (flags[idx] >>> FLAG_MASK_SLOT_SHIFT) & 0xFFFF;
+                int movedSlot = unpackMaskSlot(flags[idx]);
                 maskOwnerEntry[movedSlot] = idx;
             }
             markMetaDirty(idx);
         }
         hashDirty = true;
-        boundsDirty = true;
     }
 
     private int findEarliestExpiringEntry() {
@@ -961,7 +1340,7 @@ public final class VoxelHeatFieldStore {
                 removeEntryAt(oldOwner);
             } else {
                 releaseMaskSlot(slot);
-                flags[oldOwner] &= ~(FLAG_HAS_VOXEL_MASK | 0xFFFF0000);
+                flags[oldOwner] &= ~(FLAG_HAS_VOXEL_MASK | FLAG_MASK_SLOT_MASK);
                 carveHeat[oldOwner] = 0f;
                 carveExpireMs[oldOwner] = 0L;
                 markMetaDirty(oldOwner);

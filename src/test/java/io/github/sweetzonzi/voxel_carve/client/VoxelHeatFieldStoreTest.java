@@ -1,5 +1,6 @@
 package io.github.sweetzonzi.voxel_carve.client;
 
+import io.github.sweetzonzi.voxel_carve.api.VoxelSpaceProvider;
 import io.github.sweetzonzi.voxel_carve.core.VoxelBitMath;
 import net.minecraft.core.Direction;
 import net.minecraft.world.phys.Vec3;
@@ -190,5 +191,131 @@ class VoxelHeatFieldStoreTest {
         // 过期后全部回收
         assertEquals(0, store.purgeExpired(now + 120_000L));
         assertEquals(0, store.activeMaskSlotCount());
+    }
+
+    @Test
+    void multiSpaceSlotIsolationBoundsSwapRemoveAndFlagsPacking() {
+        VoxelHeatFieldStore store = new VoxelHeatFieldStore();
+        int upMask = 1 << Direction.UP.get3DDataValue();
+        long[] delta = new long[VoxelBitMath.WORD_COUNT];
+        VoxelBitMath.setBit(delta, 8, 8, 8);
+        long now = 10_000L;
+
+        // 两个不同提供者使用相同值的 spaceKey (1L) 必须分入独立空间槽，不得串槽
+        VoxelSpaceProvider.ChunkTransform tA = p -> p;
+        VoxelSpaceProvider.ChunkTransform tB = p -> p;
+        VoxelSpaceProvider providerA = (lvl, cx, cz) -> tA;
+        VoxelSpaceProvider providerB = (lvl, cx, cz) -> tB;
+        Long sharedId = 1L;
+
+        // 固定地形槽 0 在 (2, 64, 2)
+        store.addCarveHeatAt(2, 64, 2, VoxelBitMath.FULL_BLOCK_MASK, delta, delta, null, 0.8f, 4.0f, 1.5f, now);
+        // 提供者 A 在 (16000, 64, 0) 与 (16005, 68, 3)
+        store.addCarveHeatAt(
+            16000, 64, 0, VoxelBitMath.FULL_BLOCK_MASK, delta, delta, null, 0.8f, 4.0f, 1.5f,
+            providerA, sharedId, tA, now
+        );
+        store.addSurfaceHeatAt(
+            16005, 68, 3, upMask, null, 0.7f, 4.0f, 2.0f,
+            providerA, sharedId, tA, now
+        );
+        // 提供者 B 使用相同的 Long(1L) 在 (-16000, 70, -5)
+        store.addCarveHeatAt(
+            -16000, 70, -5, VoxelBitMath.FULL_BLOCK_MASK, delta, delta, null, 0.8f, 4.0f, 1.5f,
+            providerB, sharedId, tB, now
+        );
+
+        assertEquals(2, store.activeMovingSpaceCount());
+        int slot0 = store.spaceSlotOfBlock(2, 64, 2);
+        int slotA = store.spaceSlotOfBlock(16000, 64, 0);
+        int slotB = store.spaceSlotOfBlock(-16000, 70, -5);
+        assertEquals(0, slot0);
+        assertTrue(slotA > 0 && slotB > 0 && slotA != slotB, "不同提供者同值 spaceKey 必须分配不同空间槽");
+        assertEquals(slotA, store.spaceSlotOfBlock(16005, 68, 3));
+        assertEquals(slotA, store.packedSpaceSlotOfBlock(16000, 64, 0));
+        assertEquals(slotA, store.packedSpaceSlotOfBlock(16005, 68, 3));
+        assertEquals(slotB, store.packedSpaceSlotOfBlock(-16000, 70, -5));
+
+        // 槽 0 包围盒不得被船厂远坐标污染
+        assertEquals(2, store.boundsMinX());
+        assertEquals(2, store.boundsMaxX());
+        assertEquals(16000, store.spaceBoundsMinX(slotA));
+        assertEquals(16005, store.spaceBoundsMaxX(slotA));
+        assertEquals(64, store.spaceBoundsMinY(slotA));
+        assertEquals(68, store.spaceBoundsMaxY(slotA));
+
+        // GPU 打包校验：spaceSlot 与 maskSlot 连续位布局互不破坏
+        store.packMetaRow(0);
+        int[] meta = store.gpuMetaStaging();
+        int[] gpuHash = store.rebuildGpuHashTableIfDirty();
+        int h = VoxelHeatFieldStore.hashBlock(16000, 64, 0);
+        boolean foundA = false;
+        for (int probe = 0; probe < 12; probe++) {
+            int stored = gpuHash[(h + probe) & VoxelHeatFieldStore.HASH_MASK];
+            if (stored == 0) break;
+            int off = (stored - 1) * VoxelHeatFieldStore.META_INTS_PER_ENTRY;
+            if (meta[off] == 16000 && meta[off + 1] == 64 && meta[off + 2] == 0) {
+                int fw = meta[off + 3];
+                assertEquals(slotA, fw >>> 27, "GLSL flags >> 27 必须还原精确空间槽");
+                assertTrue((fw & VoxelHeatFieldStore.FLAG_HAS_VOXEL_MASK) != 0);
+                foundA = true;
+                break;
+            }
+        }
+        assertTrue(foundA);
+
+        // pruneBlock 在同时有 surface + carve 时释放位图槽不得清除 spaceSlot
+        store.addSurfaceHeatAt(16000, 64, 0, upMask, null, 0.7f, 4.0f, 1.5f, providerA, sharedId, tA, now);
+        store.pruneBlock(16000, 64, 0, VoxelBitMath.FULL_BLOCK_MASK);
+        assertEquals(slotA, store.packedSpaceSlotOfBlock(16000, 64, 0), "pruneBlock 归还位图槽不得清零 spaceSlot");
+
+        // 删除边界块后单遍刷新包围盒收缩回剩余块，并校验 swap-remove 同步搬移 entrySpaceSlot
+        store.removeBlock(16005, 68, 3);
+        assertEquals(1, store.spaceBlockCount(slotA));
+        assertEquals(16000, store.spaceBoundsMinX(slotA));
+        assertEquals(16000, store.spaceBoundsMaxX(slotA));
+        assertEquals(slotB, store.spaceSlotOfBlock(-16000, 70, -5), "swap-remove 后末尾条目的空间槽必须保持正确");
+
+        // 同坐标跨空间复用（地块回收）：将 (16000, 64, 0) 迁至 providerB，原 slotA 计数归零并释放全部引用
+        store.addSurfaceHeatAt(16000, 64, 0, upMask, null, 0.7f, 4.0f, 1.5f, providerB, sharedId, tB, now + 500L);
+        assertEquals(0, store.spaceBlockCount(slotA));
+        assertNull(store.spaceProvider(slotA), "空间槽归零后必须释放 provider 引用");
+        assertNull(store.spaceKey(slotA), "空间槽归零后必须释放 spaceKey 引用");
+        assertNull(store.spaceTransform(slotA), "空间槽归零后必须释放 transform 引用");
+        assertEquals(1, store.activeMovingSpaceCount());
+        assertEquals(slotB, store.spaceSlotOfBlock(16000, 64, 0));
+        assertEquals(slotB, store.packedSpaceSlotOfBlock(16000, 64, 0));
+
+        // removeChunk 整区块回收
+        store.removeChunk(16000 >> 4, 0);
+        assertEquals(-1, store.spaceSlotOfBlock(16000, 64, 0));
+        assertEquals(1, store.spaceBlockCount(slotB));
+    }
+
+    @Test
+    void movingSpaceCapacityPurgesExpiredBeforeRejectingOverflow() {
+        VoxelHeatFieldStore store = new VoxelHeatFieldStore();
+        int upMask = 1 << Direction.UP.get3DDataValue();
+        VoxelSpaceProvider.ChunkTransform t = p -> p;
+        VoxelSpaceProvider provider = (lvl, cx, cz) -> t;
+        long now = 10_000L;
+
+        // 填满全部 31 个移动子空间槽（第 1 个使用短冷却寿命，其余长寿命）
+        store.addSurfaceHeatAt(1000, 64, 0, upMask, null, 0.5f, 0.5f, 1.0f, provider, "ship-short", t, now);
+        for (int i = 1; i < VoxelHeatFieldStore.MAX_MOVING_SPACES; i++) {
+            store.addSurfaceHeatAt(1000 + i * 32, 64, 0, upMask, null, 0.8f, 10.0f, 1.0f, provider, "ship-" + i, t, now);
+        }
+        assertEquals(VoxelHeatFieldStore.MAX_MOVING_SPACES, store.activeMovingSpaceCount());
+
+        // 全部仍存活时，第 32 个子空间安全拒绝且不崩溃、不影响固定地形槽 0
+        store.addSurfaceHeatAt(5000, 64, 0, upMask, null, 0.8f, 10.0f, 1.0f, provider, "ship-overflow", t, now + 100L);
+        assertEquals(-1, store.spaceSlotOfBlock(5000, 64, 0));
+        store.addSurfaceHeatAt(0, 64, 0, upMask, null, 0.8f, 10.0f, 1.0f, now + 100L);
+        assertEquals(0, store.spaceSlotOfBlock(0, 64, 0), "移动空间槽满时不得影响固定地形槽 0");
+
+        // 等待 ship-short 冷却过期后，新增子空间应自动先 purgeExpired 腾槽并成功插入
+        store.addSurfaceHeatAt(6000, 64, 0, upMask, null, 0.8f, 10.0f, 1.0f, provider, "ship-reclaimed", t, now + 20_000L);
+        assertTrue(store.spaceSlotOfBlock(6000, 64, 0) > 0, "满槽前应先回收已过期的子空间槽");
+        assertEquals(-1, store.spaceSlotOfBlock(1000, 64, 0));
     }
 }

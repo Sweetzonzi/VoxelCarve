@@ -10,6 +10,7 @@ import io.github.sweetzonzi.voxel_carve.network.VoxelCarveNetwork;
 import net.minecraftforge.api.distmarker.Dist;
 import net.minecraftforge.common.MinecraftForge;
 import net.minecraftforge.eventbus.api.IEventBus;
+import net.minecraftforge.fml.ModList;
 import net.minecraftforge.fml.ModLoadingContext;
 import net.minecraftforge.fml.common.Mod;
 import net.minecraftforge.fml.config.ModConfig;
@@ -54,6 +55,14 @@ public final class VoxelCarve {
 
         if (FMLEnvironment.dist == Dist.CLIENT) {
             VoxelCarveClient.init(modEventBus);
+        }
+
+        if (ModList.get().isLoaded("valkyrienskies")) {
+            try {
+                io.github.sweetzonzi.voxel_carve.compat.vs2.VS2Compat.init(FMLEnvironment.dist == Dist.CLIENT);
+            } catch (Throwable t) {
+                LOGGER.warn("Failed to initialize optional Valkyrien Skies 2 compatibility; falling back to default behavior", t);
+            }
         }
     }
 }

@@ -7,6 +7,7 @@ import io.github.sweetzonzi.voxel_carve.api.VoxelCarveTags;
 import io.github.sweetzonzi.voxel_carve.api.VoxelFieldCarve;
 import io.github.sweetzonzi.voxel_carve.api.VoxelFieldResult;
 import io.github.sweetzonzi.voxel_carve.api.VoxelSliceVisitor;
+import io.github.sweetzonzi.voxel_carve.api.VoxelSpaceProvider;
 import io.github.sweetzonzi.voxel_carve.api.VoxelTread;
 import io.github.sweetzonzi.voxel_carve.api.async.VoxelCarveOpMeta;
 import io.github.sweetzonzi.voxel_carve.api.async.VoxelDamageListener;
@@ -154,6 +155,14 @@ public final class LevelVoxelDamageManager {
          * @return 局部索引到半格掩码的映射；无变形方块时返回 {@code null}
          */
         @Nullable Int2IntOpenHashMap buildSectionCollisionHalfMasks(@NotNull SectionPos sectionPos);
+
+        /**
+         * 清理客户端指定区块的全部微体素损伤快照与表面焦痕（仅客户端主线程调用）。
+         *
+         * @param level    客户端世界实例
+         * @param chunkPos 待清理的区块坐标
+         */
+        void clearChunk(@NotNull Level level, @NotNull ChunkPos chunkPos);
     }
 
     /**
@@ -434,11 +443,16 @@ public final class LevelVoxelDamageManager {
         if (state.isAir()) return false;
         if (state.hasBlockEntity()) return false;
         if (state.getRenderShape() != RenderShape.MODEL) return false;
-        if (!level.getWorldBorder().isWithinBounds(pos)) return false;
         float destroySpeed = state.getDestroySpeed(level, pos);
         if (destroySpeed < 0f) return false;
         if (!passesBlockTagFilter(state)) return false;
-        return VoxelSolidMaskCache.getSolidCount(state) > 0;
+        if (VoxelSolidMaskCache.getSolidCount(state) <= 0) return false;
+        VoxelSpaceProvider.ChunkTransform transform = VoxelSpaceRegistry.resolveChunk(level, pos.getX() >> 4, pos.getZ() >> 4);
+        if (transform != null) {
+            Vec3 worldPos = VoxelSpaceRegistry.toWorldSafe(transform, Vec3.atCenterOf(pos));
+            return level.getWorldBorder().isWithinBounds(worldPos.x, worldPos.z);
+        }
+        return level.getWorldBorder().isWithinBounds(pos);
     }
 
     /**
@@ -1436,8 +1450,9 @@ public final class LevelVoxelDamageManager {
                 LevelChunk chunk = getLoadedChunk(secPos.x(), secPos.z());
                 if (chunk == null) continue;
                 List<SectionVoxelOpsPayload.Op> coalesced = coalesceClearOps(rawOps);
+                Collection<ServerPlayer> customPlayers = VoxelSpaceRegistry.getTrackingPlayers(level, chunk.getPos());
                 for (SectionVoxelOpsPayload packet : SectionVoxelOpsPayload.split(secPos, coalesced)) {
-                    VoxelCarveNetwork.sendToTrackingChunk(chunk, packet);
+                    sendToChunkRecipients(chunk, customPlayers, packet);
                 }
             }
             pendingOpsForClient.clear();
@@ -1467,10 +1482,41 @@ public final class LevelVoxelDamageManager {
                 entries.add(new SectionVoxelDamagePayload.BlockEntry(localIdx, mask, dmg != null ? dmg.scorchLevel : 0));
             }
             if (!entries.isEmpty()) {
-                VoxelCarveNetwork.sendToTrackingChunk(chunk, new SectionVoxelDamagePayload(secPos, entries));
+                Collection<ServerPlayer> customPlayers = VoxelSpaceRegistry.getTrackingPlayers(level, chunk.getPos());
+                sendToChunkRecipients(chunk, customPlayers, new SectionVoxelDamagePayload(secPos, entries));
             }
         }
         dirtyBlocksForClient.clear();
+    }
+
+    private void sendToChunkRecipients(
+        @NotNull LevelChunk chunk,
+        @Nullable Collection<ServerPlayer> customPlayers,
+        @NotNull Object packet
+    ) {
+        if (customPlayers != null) {
+            for (ServerPlayer player : customPlayers) {
+                if (player != null && player.serverLevel() == level) {
+                    VoxelCarveNetwork.sendToPlayer(player, packet);
+                }
+            }
+            return;
+        }
+        VoxelCarveNetwork.sendToTrackingChunk(chunk, packet);
+    }
+
+    /**
+     * 按区块坐标向指定玩家补发该区块全部现存微体素损伤快照（仅主线程调用）。
+     * 区块未加载或无损伤时为空操作。
+     *
+     * @param chunkPos 目标区块坐标
+     * @param player   目标服务端玩家
+     */
+    public void syncChunkToPlayer(@NotNull ChunkPos chunkPos, @NotNull ServerPlayer player) {
+        LevelChunk chunk = getLoadedChunk(chunkPos.x, chunkPos.z);
+        if (chunk != null) {
+            sendChunkToPlayer(chunk, player);
+        }
     }
 
     /**
@@ -1865,6 +1911,10 @@ public final class LevelVoxelDamageManager {
 
     private boolean hasBlockingEntity(BlockPos pos) {
         AABB box = new AABB(pos);
+        VoxelSpaceProvider.ChunkTransform transform = VoxelSpaceRegistry.resolveChunk(level, pos.getX() >> 4, pos.getZ() >> 4);
+        if (transform != null) {
+            box = VoxelSpaceRegistry.toWorldBoundsSafe(transform, box);
+        }
         return !level.getEntities((Entity) null, box, e -> !e.isSpectator() && e.isAlive()).isEmpty();
     }
 
