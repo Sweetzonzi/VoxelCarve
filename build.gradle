@@ -226,7 +226,10 @@ def prepareGameTestEnvironment = tasks.register('prepareGameTestEnvironment') {
                 '["Krunch Konfig"]',
                 'shipLoadFreezeSeconds = 0.0',
                 '["Physics Thread Settings"]',
-                'synchronizePhysics = false'
+                'synchronizePhysics = false',
+                '["Connectivity Settings (Experimental)"]',
+                'enableConnectivity = true',
+                'enableSplitting = true'
             ].join('\n') + '\n', 'UTF-8')
         }
         new File(runDir, 'eula.txt').setText('eula=true\n', 'UTF-8')

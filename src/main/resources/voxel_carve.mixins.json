@@ -2,6 +2,7 @@
   "required": true,
   "minVersion": "0.8",
   "package": "io.github.sweetzonzi.voxel_carve.mixin",
+  "plugin": "io.github.sweetzonzi.voxel_carve.mixin.VoxelCarveMixinPlugin",
   "compatibilityLevel": "JAVA_17",
   "refmap": "voxel_carve.refmap.json",
   "mixins": [
@@ -11,7 +12,8 @@
     "ClipContextAccessor",
     "PistonBaseBlockMixin",
     "PistonMovingBlockEntityMixin",
-    "ServerLevelVoxelDamageMixin"
+    "ServerLevelVoxelDamageMixin",
+    "compat.vs2.VS2RelocationUtilMixin"
   ],
   "client": [
     "client.LevelRendererHeatMixin"
