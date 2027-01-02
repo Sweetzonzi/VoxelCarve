@@ -1,5 +1,6 @@
 package io.github.sweetzonzi.voxel_carve.client;
 
+import io.github.sweetzonzi.voxel_carve.client.physicsmod.DebrisHeatRenderer;
 import io.github.sweetzonzi.voxel_carve.client.yuushya.YuushyaLocalModel;
 import net.minecraft.client.renderer.block.BlockModelShaper;
 import net.minecraft.client.resources.model.BakedModel;
@@ -31,12 +32,13 @@ public final class VoxelCarveClient {
     }
 
     /**
-     * 初始化 VoxelCarve 客户端组件（仅在客户端模组构造阶段调用）。
+     * 客户端模组构造阶段注册主线程处理器与渲染资源。
      *
      * @param modEventBus 模组事件总线，用于订阅 {@link ModelEvent.ModifyBakingResult}
      */
     public static void init(@NotNull IEventBus modEventBus) {
         ClientVoxelDamage.init();
+        if (ModList.get().isLoaded("physicsmod")) modEventBus.addListener(DebrisHeatRenderer::register);
         modEventBus.addListener(VoxelCarveClient::onModifyBakingResult);
         modEventBus.addListener(VoxelCarveClient::onRegisterReloadListeners);
         NeoForge.EVENT_BUS.register(ClientVoxelDamage.INSTANCE);

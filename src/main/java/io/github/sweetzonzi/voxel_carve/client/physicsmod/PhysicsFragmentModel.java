@@ -48,6 +48,7 @@ public final class PhysicsFragmentModel {
         // 相邻碎片在切面上共享顶点，碰撞体略向内收，避免入世时挤飞。
         entity.enlargeHitbox.set(0.92f);
         if (StarterClient.sable) SableCreate.transformPhysicsEntity(level, pos, entity);
+        DebrisHeat.fragment(entity, state, pos, piece);
         return entity;
     }
 

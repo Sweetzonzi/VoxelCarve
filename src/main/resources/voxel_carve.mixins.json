@@ -19,6 +19,9 @@
   ],
   "client": [
     "compat.physicsmod.PhysicsUpdaterMixin",
+    "compat.physicsmod.ClientExplosionHeatMixin",
+    "compat.physicsmod.PhysicsWorldHeatMixin",
+    "compat.physicsmod.PhysicsHeatRendererMixin",
     "client.LevelRendererHeatMixin"
   ],
   "injectors": {

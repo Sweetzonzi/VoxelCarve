@@ -2,6 +2,7 @@ package io.github.sweetzonzi.voxel_carve.client;
 
 import io.github.sweetzonzi.voxel_carve.api.VoxelCarveProfile;
 import io.github.sweetzonzi.voxel_carve.api.VoxelSpaceProvider;
+import io.github.sweetzonzi.voxel_carve.client.physicsmod.DebrisHeat;
 import io.github.sweetzonzi.voxel_carve.client.physicsmod.PhysicsDebris;
 import io.github.sweetzonzi.voxel_carve.core.LevelVoxelDamageManager;
 import io.github.sweetzonzi.voxel_carve.core.VoxelBitMath;
@@ -335,6 +336,7 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
 
             if (entry.trimmedMask().length == 0) {
                 clearSurfaceScorch(secLong, localIdx, mutablePos);
+                if (physicsDebris) DebrisHeat.rememberSurface(mutablePos);
                 VoxelHeatOverlayRenderer.INSTANCE.removeBlock(mutablePos);
                 VoxelDeferredHeatRenderer.INSTANCE.removeBlock(mutablePos);
                 ConcurrentHashMap<Integer, ClientBlockDamage> secMap = sections.get(secLong);
@@ -488,7 +490,7 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
             } else if (op instanceof SectionVoxelOpsPayload.Op.Carve s) {
                 VoxelCarveReplay replay = new VoxelCarveReplay(s);
                 boolean anyCollisionChanged = false;
-                float heat = VoxelCarveProfile.unpackHeat(s.styleByte());
+                float heat = replay.heat();
                 float baseTau = VoxelDamageSettings.heatCoolingTimeConstantSeconds();
                 boolean emitHeat = canEmitHeat && heat > 0.03f && baseTau > 0.001f;
                 int n = s.localIndices().length;
@@ -650,6 +652,7 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
      */
     private @Nullable ClientBlockDamage clearLocal(Level level, long secLong, int localIdx, BlockPos pos) {
         clearSurfaceScorch(secLong, localIdx, pos);
+        if (physicsDebris) DebrisHeat.rememberSurface(pos);
         VoxelHeatOverlayRenderer.INSTANCE.removeBlock(pos);
         VoxelDeferredHeatRenderer.INSTANCE.removeBlock(pos);
         var secMap = sections.get(secLong);
@@ -685,6 +688,8 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
         int count = Math.min(desired, budget);
         BlockParticleOption particleData = new BlockParticleOption(ParticleTypes.BLOCK, state);
         RandomSource rand = level.getRandom();
+        float heat = physicsDebris ? Math.max(DebrisHeat.surface(spray.pos()), VoxelCarveProfile.unpackHeat(op.styleByte())
+                * VoxelCarveMath.radialHeatFactor(origin, spray.pos().getX() + 0.5, spray.pos().getY() + 0.5, spray.pos().getZ() + 0.5)) : 0;
         if (op instanceof SectionVoxelOpsPayload.Op.ConeCarve
                 || op instanceof SectionVoxelOpsPayload.Op.PerBlockSphere
                 || op instanceof SectionVoxelOpsPayload.Op.FieldCarve field && field.field().origin() != null) {
@@ -695,8 +700,7 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
                     velocity = end.subtract(point);
                 }
                 // Physics Mod 将方块粒子的输入速度乘以 2，原版粒子构造器会归一化输入方向。
-                level.addParticle(particleData, point.x, point.y, point.z,
-                        velocity.x * 0.5, velocity.y * 0.5, velocity.z * 0.5);
+                spawnDust(level, particleData, point, velocity.scale(0.5), heat);
             };
             if (op instanceof SectionVoxelOpsPayload.Op.ConeCarve cone) {
                 debrisParticlesThisTick += spray.projectile(cone, desired, budget, rand, emit);
@@ -712,9 +716,25 @@ public final class ClientVoxelDamage implements LevelVoxelDamageManager.ClientVo
             double vx = (rand.nextDouble() - 0.5) * 0.28;
             double vy = 0.06 + rand.nextDouble() * 0.18;
             double vz = (rand.nextDouble() - 0.5) * 0.28;
-            level.addParticle(particleData, worldFx.x + ox, worldFx.y + oy, worldFx.z + oz, vx, vy, vz);
+            spawnDust(level, particleData, worldFx.add(ox, oy, oz), new Vec3(vx, vy, vz), heat);
         }
         debrisParticlesThisTick += count;
+    }
+
+    /**
+     * 客户端主线程为一次粒子提交绑定热量，物理模组同步转换时读取。
+     * @param level 客户端世界
+     * @param data 来源材质
+     * @param p 世界坐标，单位为格
+     * @param v 输入速度，物理模组以两倍数值作为格每秒
+     * @param heat 归一化温度，零表示无红热
+     */
+    private static void spawnDust(Level level, BlockParticleOption data, Vec3 p, Vec3 v, float heat) {
+        if (heat > VoxelCarveMath.VISIBLE_TEMP_CUTOFF) {
+            DebrisHeat.withDust(data.getState(), heat, () -> level.addParticle(data, p.x, p.y, p.z, v.x, v.y, v.z));
+        } else {
+            level.addParticle(data, p.x, p.y, p.z, v.x, v.y, v.z);
+        }
     }
 
     @SuppressWarnings("deprecation")

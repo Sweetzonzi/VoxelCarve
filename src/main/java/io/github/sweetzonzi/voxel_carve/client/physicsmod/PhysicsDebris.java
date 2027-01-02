@@ -55,6 +55,7 @@ public final class PhysicsDebris {
                     if (holes == prior) holes = prior.clone();
                     for (int i = 0; i < delta.length; i++) holes[i] |= delta[i];
                 }
+                DebrisHeat.rememberCut(pos, solid, holes, delta, step.replay);
             }
             return holes;
         }
@@ -114,6 +115,7 @@ public final class PhysicsDebris {
     /** 客户端主线程按游戏刻重置配额，覆盖物理模组对子世界装配的两刻延迟。 */
     public static void nextTick() {
         tick++;
+        DebrisHeat.nextTick();
         budget = tickLimit();
         if (!pending.isEmpty()) pending.values().removeIf(p -> tick > p.until);
     }
@@ -123,6 +125,7 @@ public final class PhysicsDebris {
      * @param chunk 卸载区块，退出世界时为空
      */
     public static void unload(@Nullable ChunkPos chunk) {
+        DebrisHeat.unload(chunk);
         if (chunk == null) {
             pending.clear();
             budget = tickLimit();

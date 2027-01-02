@@ -935,6 +935,43 @@ public final class VoxelHeatFieldStore {
         return t;
     }
 
+    /**
+     * 客户端主线程按方块坐标查询拆离时的余热。
+     * @param pos 来源格子的存储坐标
+     * @param nowMs 当前时间，单位为毫秒
+     * @return 雕刻面与表面标记的最高代表温度，无热量时为零
+     */
+    public float temperatureAt(BlockPos pos, long nowMs) {
+        int idx = posToSlot.get(pos.asLong());
+        return idx < 0 ? 0 : representativeTempAt(idx, nowMs);
+    }
+
+    /**
+     * 客户端主线程在拆离前按热力位图保存每处材料的余热。
+     * @param pos 方块存储坐标
+     * @param nowMs 采样时间，单位为毫秒
+     * @param out 本格的碎片热场
+     */
+    public void copyHeat(BlockPos pos, long nowMs, FragmentHeatField out) {
+        int i = posToSlot.get(pos.asLong());
+        if (i < 0) return;
+        int f = flags[i];
+        if ((f & FLAG_HAS_VOXEL_MASK) != 0 && nowMs < carveExpireMs[i]) {
+            float heat = VoxelCarveMath.bernoulliCoolingTemp(carveHeat[i], carveInvTau[i],
+                    (nowMs - carveSpawnMs[i]) * 0.001f);
+            int base = unpackMaskSlot(f) * MASK_INTS_PER_SLOT;
+            for (int w = 0; w < VoxelBitMath.WORD_COUNT; w++) {
+                int j = base + w * 2;
+                long bits = Integer.toUnsignedLong(maskPool[j]) | ((long) maskPool[j + 1] << 32);
+                out.addWord(w, bits, heat);
+            }
+        }
+        if ((f & FLAG_SURFACE_MASK_BITS) != 0 && nowMs < surfExpireMs[i]) {
+            out.addFaces(f & FLAG_SURFACE_MASK_BITS, VoxelCarveMath.bernoulliCoolingTemp(surfHeat[i], surfInvTau[i],
+                    (nowMs - surfSpawnMs[i]) * 0.001f));
+        }
+    }
+
     /** 按坐标查询当前最大初始温度（供测试校验）。 */
     float maxInitialTempOfBlock(int bx, int by, int bz) {
         int idx = posToSlot.get(BlockPos.asLong(bx, by, bz));
