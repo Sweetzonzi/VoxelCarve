@@ -106,6 +106,15 @@ sourceSets.main.resources { srcDir 'src/generated/resources' }
 
 // ---- 开发期仅客户端验收 mod（不进发布产物、不进 runServer / runGameTestServer / test）----
 configurations {
+    yuushyaDev {
+        canBeConsumed = false
+        canBeResolved = true
+    }
+    physicsDev {
+        canBeConsumed = false
+        canBeResolved = true
+    }
+    compileOnly.extendsFrom yuushyaDev, physicsDev
     devClientMods {
         canBeConsumed = false
         canBeResolved = true
@@ -113,6 +122,10 @@ configurations {
 }
 
 dependencies {
+    yuushyaDev "maven.modrinth:yuushya-townscape:${yuushya_version_id}"
+    yuushyaDev "maven.modrinth:architectury-api:${architectury_version_id}"
+    physicsDev "maven.modrinth:physicsmod:${physicsmod_version_id}"
+
     // Sable 可选兼容（compileOnly，不写入发布 POM，未安装 Sable 时零运行时加载）
     compileOnly(sableBinary) { transitive = false }
     compileOnly('dev.ryanhcode.sable-companion:sable-companion-common-1.21.1:1.6.0') { transitive = false }
@@ -128,6 +141,15 @@ dependencies {
     devClientMods "maven.modrinth:rhino:${rhino_version}"
 }
 
+if (providers.gradleProperty('withYuushya').map { it.toBoolean() }.getOrElse(false)) {
+    sourceSets.main.java.srcDir 'src/yuushyaTest/java'
+    ['runClient', 'runServer', 'runGameTestServer'].each { name ->
+        tasks.named(name).configure { run -> run.classpathProvider.from(configurations.yuushyaDev) }
+    }
+}
+if (providers.gradleProperty('withPhysicsMod').map { it.toBoolean() }.getOrElse(false)) {
+    tasks.named('runClient').configure { run -> run.classpathProvider.from(configurations.physicsDev) }
+}
 tasks.named('runClient').configure { runClient ->
     runClient.classpathProvider.from(configurations.devClientMods)
 }

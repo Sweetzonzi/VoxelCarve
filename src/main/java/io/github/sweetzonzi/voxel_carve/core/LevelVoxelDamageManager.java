@@ -74,6 +74,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 
+import static io.github.sweetzonzi.voxel_carve.network.SectionVoxelOpsPayload.COLLAPSE;
+
 /**
  * 服务端主线程的微体素地形破坏管理器（每个 {@link ServerLevel} 对应一份实例）。
  * <p>
@@ -283,7 +285,7 @@ public final class LevelVoxelDamageManager {
     }
 
     /**
-     * 在维度卸载时移除该维度对应的管理器实例（线程安全）。
+     * 在维度卸载时释放该维度对应的管理器实例（线程安全）。
      *
      * @param level 即将卸载的服务端世界
      */
@@ -326,8 +328,8 @@ public final class LevelVoxelDamageManager {
      * 草/菌丝/泥土表层演替、下界菌岩/下界岩演替、同基块铜氧化与打蜡/除蜡、
      * 珊瑚块枯死、混凝土粉末固化、海绵干湿切换以及幽匿蔓延。
      *
-     * @param oldState 变更前状态
-     * @param newState 变更后状态
+     * @param oldState 方块更新前的状态
+     * @param newState 方块更新后的状态
      * @return 若可安全原地保留微体素损伤则返回 {@code true}
      */
     public static boolean isCompatibleStateTransition(@NotNull BlockState oldState, @NotNull BlockState newState) {
@@ -637,12 +639,13 @@ public final class LevelVoxelDamageManager {
 
         int[] stats = new int[3]; // 0=affected, 1=newlyCarved, 2=collapsed
         BlockPos.MutableBlockPos mutablePos = new BlockPos.MutableBlockPos();
+        Set<BlockPos> remnants = new HashSet<>();
         ArrayList<BlockPos> survivedPositions = new ArrayList<>(8);
         ArrayList<BlockPos> collapsedPositions = new ArrayList<>(4);
 
         VoxelCarveMath.forEachBlockInSphere(center, effRadius, profile, (bx, by, bz) -> {
             mutablePos.set(bx, by, bz);
-            int outcome = carveSphereSingleBlock(mutablePos, center, effRadius, profile, settings, false);
+            int outcome = carveSphereSingleBlock(mutablePos, center, effRadius, profile, settings, remnants);
             if (outcome > 0) {
                 stats[0]++;
                 stats[1] += outcome;
@@ -655,38 +658,20 @@ public final class LevelVoxelDamageManager {
             }
         });
 
-        PruneBatchResult pruneRes = pruneFloatingBatch(survivedPositions, settings);
+        PruneBatchResult pruneRes = pruneFloatingBatch(survivedPositions, settings, remnants, Set.of());
         stats[1] += pruneRes.extraPruned;
         stats[2] += pruneRes.extraCollapsed;
         collapsedPositions.addAll(pruneRes.collapsedPositions);
 
-        Long2ObjectOpenHashMap<ArrayList<Short>> survivedBySection = new Long2ObjectOpenHashMap<>();
-        for (BlockPos pos : survivedPositions) {
-            if (!hasDamage(pos)) continue;
-            long secLong = SectionPos.asLong(pos);
-            short localIdx = (short) VoxelBitMath.sectionLocalIndex(pos.getX() & 15, pos.getY() & 15, pos.getZ() & 15);
-            survivedBySection.computeIfAbsent(secLong, k -> new ArrayList<>(8)).add(localIdx);
-        }
-        ObjectIterator<Long2ObjectMap.Entry<ArrayList<Short>>> secIt = survivedBySection.long2ObjectEntrySet().fastIterator();
         byte styleByte = profile.packStyleByte();
-        while (secIt.hasNext()) {
-            Long2ObjectMap.Entry<ArrayList<Short>> e = secIt.next();
-            ArrayList<Short> list = e.getValue();
-            list.sort(Short::compare);
-            short[] indices = new short[list.size()];
-            short[] radii = new short[list.size()];
-            for (int i = 0; i < list.size(); i++) {
-                indices[i] = list.get(i);
-                radii[i] = qRadius;
-            }
-            enqueueClientOp(
-                e.getLongKey(),
-                new SectionVoxelOpsPayload.Op.PerBlockSphere(
-                    center.x, center.y, center.z, profile.roughness(), profile.seed(), indices, radii, styleByte,
-                    profile.surface(), profile.impactEffects(), pruneRes.forSection(e.getLongKey(), indices)
-                )
-            );
-        }
+        replaySections(survivedPositions, remnants).forEach((section, list) -> {
+            short[] indices = toShortArray(list);
+            short[] radii = new short[indices.length];
+            Arrays.fill(radii, qRadius);
+            enqueueClientOp(section, new SectionVoxelOpsPayload.Op.PerBlockSphere(
+                center.x, center.y, center.z, profile.roughness(), profile.seed(), indices, radii, styleByte,
+                profile.surface(), profile.impactEffects(), pruneRes.forSection(section, indices)));
+        });
         if (!collapsedPositions.isEmpty() && styleByte != 0) {
             enqueueSurfaceMarksForVoids(collapsedPositions, center, styleByte);
         }
@@ -714,33 +699,30 @@ public final class LevelVoxelDamageManager {
         float effRadius = VoxelBitMath.dequantizeRadius(qRadius);
         if (effRadius <= 0f) return VoxelCarveResult.EMPTY;
 
-        int outcome = carveSphereSingleBlock(blockPos, center, effRadius, profile, settings, false);
+        Set<BlockPos> remnants = new HashSet<>();
+        int outcome = carveSphereSingleBlock(blockPos, center, effRadius, profile, settings, remnants);
         if (outcome == 0) return VoxelCarveResult.EMPTY;
         byte styleByte = profile.packStyleByte();
         BlockPos immutablePos = blockPos.immutable();
-        if (outcome < 0) {
+        PruneBatchResult prune = outcome > 0
+            ? pruneFloatingBatch(List.of(immutablePos), settings, remnants, Set.of()) : PruneBatchResult.EMPTY;
+        boolean collapsed = outcome < 0 || prune.extraCollapsed > 0;
+        int carved = Math.abs(outcome) + prune.extraPruned;
+        if (collapsed) {
             if (styleByte != 0) enqueueSurfaceMarksForVoids(List.of(immutablePos), center, styleByte);
-            return new VoxelCarveResult(1, -outcome, 1);
-        }
-
-        PruneBatchResult prune = pruneFloatingBatch(List.of(immutablePos), settings);
-        if (prune.extraCollapsed > 0) {
-            if (styleByte != 0) enqueueSurfaceMarksForVoids(List.of(immutablePos), center, styleByte);
-            return new VoxelCarveResult(1, outcome + prune.extraPruned, 1);
+            if (remnants.isEmpty()) return new VoxelCarveResult(1, carved, 1);
         }
         long secLong = SectionPos.asLong(immutablePos);
-        short localIdx = (short) VoxelBitMath.sectionLocalIndex(
-            immutablePos.getX() & 15, immutablePos.getY() & 15, immutablePos.getZ() & 15
-        );
         enqueueClientOp(
             secLong,
             new SectionVoxelOpsPayload.Op.PerBlockSphere(
                 center.x, center.y, center.z, profile.roughness(), profile.seed(),
-                new short[]{localIdx}, new short[]{qRadius}, styleByte, profile.surface(), profile.impactEffects(),
+                new short[]{targetIndex(immutablePos, collapsed)}, new short[]{qRadius}, styleByte,
+                profile.surface(), profile.impactEffects(),
                 new VoxelPruneSupport[]{prune.support.get(immutablePos)}
             )
         );
-        return new VoxelCarveResult(1, outcome + prune.extraPruned, 0);
+        return new VoxelCarveResult(1, carved, collapsed ? 1 : 0);
     }
 
     /**
@@ -763,9 +745,10 @@ public final class LevelVoxelDamageManager {
         int affected = 0;
         int newlyCarved = 0;
         int collapsed = 0;
+        Set<BlockPos> remnants = new HashSet<>();
         ArrayList<BlockPos> survivedPositions = new ArrayList<>(blockRadii.size());
         ArrayList<BlockPos> collapsedPositions = new ArrayList<>(4);
-        HashMap<BlockPos, Short> survivedRadii = new HashMap<>(blockRadii.size());
+        HashMap<BlockPos, Short> targetRadii = new HashMap<>(blockRadii.size());
 
         for (Map.Entry<BlockPos, Float> entry : blockRadii.entrySet()) {
             BlockPos pos = entry.getKey();
@@ -777,13 +760,13 @@ public final class LevelVoxelDamageManager {
             float effRadius = VoxelBitMath.dequantizeRadius(qRadius);
             if (effRadius <= 0f) continue;
 
-            int outcome = carveSphereSingleBlock(pos, origin, effRadius, profile, settings, false);
+            int outcome = carveSphereSingleBlock(pos, origin, effRadius, profile, settings, remnants);
+            if (outcome != 0) targetRadii.put(pos.immutable(), qRadius);
             if (outcome > 0) {
                 affected++;
                 newlyCarved += outcome;
                 BlockPos imm = pos.immutable();
                 survivedPositions.add(imm);
-                survivedRadii.put(imm, qRadius);
             } else if (outcome < 0) {
                 affected++;
                 newlyCarved += -outcome;
@@ -792,43 +775,21 @@ public final class LevelVoxelDamageManager {
             }
         }
 
-        PruneBatchResult pruneRes = pruneFloatingBatch(survivedPositions, settings);
+        PruneBatchResult pruneRes = pruneFloatingBatch(survivedPositions, settings, remnants, Set.of());
         newlyCarved += pruneRes.extraPruned;
         collapsed += pruneRes.extraCollapsed;
         collapsedPositions.addAll(pruneRes.collapsedPositions);
 
-        record IdxRad(short idx, short qRad) {}
-        Long2ObjectOpenHashMap<ArrayList<IdxRad>> idxBySection = new Long2ObjectOpenHashMap<>();
-        for (BlockPos pos : survivedPositions) {
-            if (!hasDamage(pos)) continue;
-            Short qRadius = survivedRadii.get(pos);
-            if (qRadius == null) continue;
-            long secLong = SectionPos.asLong(pos);
-            short localIdx = (short) VoxelBitMath.sectionLocalIndex(pos.getX() & 15, pos.getY() & 15, pos.getZ() & 15);
-            idxBySection.computeIfAbsent(secLong, k -> new ArrayList<>(16)).add(new IdxRad(localIdx, qRadius));
-        }
-
         byte styleByte = profile.packStyleByte();
-        ObjectIterator<Long2ObjectMap.Entry<ArrayList<IdxRad>>> secIt = idxBySection.long2ObjectEntrySet().fastIterator();
-        while (secIt.hasNext()) {
-            Long2ObjectMap.Entry<ArrayList<IdxRad>> e = secIt.next();
-            ArrayList<IdxRad> pairs = e.getValue();
-            pairs.sort(Comparator.comparingInt(p -> p.idx & 0xFFF));
-            int n = pairs.size();
-            short[] indices = new short[n];
-            short[] radii = new short[n];
-            for (int i = 0; i < n; i++) {
-                indices[i] = pairs.get(i).idx;
-                radii[i] = pairs.get(i).qRad;
-            }
-            enqueueClientOp(
-                e.getLongKey(),
-                new SectionVoxelOpsPayload.Op.PerBlockSphere(
-                    origin.x, origin.y, origin.z, profile.roughness(), profile.seed(), indices, radii, styleByte,
-                    profile.surface(), profile.impactEffects(), pruneRes.forSection(e.getLongKey(), indices)
-                )
-            );
-        }
+        replaySections(survivedPositions, remnants).forEach((section, list) -> {
+            short[] indices = toShortArray(list);
+            short[] radii = new short[indices.length];
+            SectionPos sec = SectionPos.of(section);
+            for (int i = 0; i < indices.length; i++) radii[i] = targetRadii.get(targetPos(sec, indices[i]));
+            enqueueClientOp(section, new SectionVoxelOpsPayload.Op.PerBlockSphere(
+                origin.x, origin.y, origin.z, profile.roughness(), profile.seed(), indices, radii, styleByte,
+                profile.surface(), profile.impactEffects(), pruneRes.forSection(section, indices)));
+        });
         if (!collapsedPositions.isEmpty() && styleByte != 0) {
             enqueueSurfaceMarksForVoids(collapsedPositions, origin, styleByte);
         }
@@ -876,12 +837,13 @@ public final class LevelVoxelDamageManager {
 
         int[] stats = new int[3];
         BlockPos.MutableBlockPos mutablePos = new BlockPos.MutableBlockPos();
+        Set<BlockPos> remnants = new HashSet<>();
         ArrayList<BlockPos> survivedPositions = new ArrayList<>(4);
         ArrayList<BlockPos> collapsedPositions = new ArrayList<>(2);
 
         VoxelCarveMath.forEachBlockInCone(start, end, startRadius, endRadius, profile, (bx, by, bz) -> {
             mutablePos.set(bx, by, bz);
-            int outcome = carveConeSingleBlock(mutablePos, start, end, startRadius, endRadius, profile, settings, false);
+            int outcome = carveConeSingleBlock(mutablePos, start, end, startRadius, endRadius, profile, settings, remnants);
             if (outcome > 0) {
                 stats[0]++;
                 stats[1] += outcome;
@@ -894,35 +856,19 @@ public final class LevelVoxelDamageManager {
             }
         });
 
-        PruneBatchResult pruneRes = pruneFloatingBatch(survivedPositions, settings);
+        PruneBatchResult pruneRes = pruneFloatingBatch(survivedPositions, settings, remnants, Set.of());
         stats[1] += pruneRes.extraPruned;
         stats[2] += pruneRes.extraCollapsed;
         collapsedPositions.addAll(pruneRes.collapsedPositions);
 
-        Long2ObjectOpenHashMap<ArrayList<Short>> survivedBySection = new Long2ObjectOpenHashMap<>();
-        for (BlockPos pos : survivedPositions) {
-            if (!hasDamage(pos)) continue;
-            long secLong = SectionPos.asLong(pos);
-            short localIdx = (short) VoxelBitMath.sectionLocalIndex(pos.getX() & 15, pos.getY() & 15, pos.getZ() & 15);
-            survivedBySection.computeIfAbsent(secLong, k -> new ArrayList<>(4)).add(localIdx);
-        }
         byte styleByte = profile.packStyleByte();
-        ObjectIterator<Long2ObjectMap.Entry<ArrayList<Short>>> secIt = survivedBySection.long2ObjectEntrySet().fastIterator();
-        while (secIt.hasNext()) {
-            Long2ObjectMap.Entry<ArrayList<Short>> e = secIt.next();
-            ArrayList<Short> list = e.getValue();
-            list.sort(Short::compare);
-            short[] indices = new short[list.size()];
-            for (int i = 0; i < list.size(); i++) indices[i] = list.get(i);
-            enqueueClientOp(
-                e.getLongKey(),
-                new SectionVoxelOpsPayload.Op.ConeCarve(
-                    start.x, start.y, start.z, end.x, end.y, end.z,
-                    startRadius, endRadius, profile.roughness(), profile.seed(), indices, styleByte,
-                    profile.surface(), profile.impactEffects(), pruneRes.forSection(e.getLongKey(), indices)
-                )
-            );
-        }
+        replaySections(survivedPositions, remnants).forEach((section, list) -> {
+            short[] indices = toShortArray(list);
+            enqueueClientOp(section, new SectionVoxelOpsPayload.Op.ConeCarve(
+                start.x, start.y, start.z, end.x, end.y, end.z,
+                startRadius, endRadius, profile.roughness(), profile.seed(), indices, styleByte,
+                profile.surface(), profile.impactEffects(), pruneRes.forSection(section, indices)));
+        });
         if (!collapsedPositions.isEmpty() && styleByte != 0) {
             enqueueSurfaceMarksForVoids(collapsedPositions, start.lerp(end, 0.5), styleByte);
         }
@@ -990,6 +936,7 @@ public final class LevelVoxelDamageManager {
         if (!settings.enabled() || targets.isEmpty() || targets.size() > 64) return VoxelCarveResult.EMPTY;
         java.util.Objects.requireNonNull(profile, "profile");
 
+        Set<BlockPos> remnants = new HashSet<>();
         List<BlockPos> survivors = new ArrayList<>();
         int scorch = profile.quantizedScorch();
         int carved = 0, collapsed = 0;
@@ -1005,14 +952,14 @@ public final class LevelVoxelDamageManager {
             BlockVoxelDamage prior = getExistingDamage(chunk, pos.asLong());
             long[] delta = shape.delta(pos, solid.mask, prior == null ? null : prior.carvedMask, profile);
             if (delta == null) continue;
-            int result = applyDeltaToBlock(chunk, pos, state, delta, settings, false, scorch);
+            int result = applyDeltaToBlock(chunk, pos, state, delta, settings, remnants, scorch);
             if (result > 0) survivors.add(pos);
             if (result < 0) collapsed++;
             carved += Math.abs(result);
         }
         if (carved == 0) return VoxelCarveResult.EMPTY;
-        PruneBatchResult prune = pruneFloatingBatch(survivors, settings);
-        survivingSections(survivors).forEach((section, list) -> {
+        PruneBatchResult prune = pruneFloatingBatch(survivors, settings, remnants, Set.of());
+        replaySections(survivors, remnants).forEach((section, list) -> {
             short[] ids = toShortArray(list);
             var support = prune.forSection(section, ids);
             enqueueClientOp(section, switch (shape) {
@@ -1023,14 +970,23 @@ public final class LevelVoxelDamageManager {
         return new VoxelCarveResult(survivors.size() + collapsed, carved + prune.extraPruned, collapsed + prune.extraCollapsed);
     }
 
-    private Map<Long, List<Short>> survivingSections(List<BlockPos> survivors) {
+    /**
+     * 服务端主线程按区段汇总可重放的目标，位置排序不受坍塌位影响。
+     * @param survivors 直接雕刻后仍有战损的格子，可能因悬空剪枝消失
+     * @param remnants 直接雕刻或剪枝后带有残量的坍塌格
+     * @return 各区段的有序目标，排除已完全挖空的格子
+     */
+    private Map<Long, List<Short>> replaySections(List<BlockPos> survivors, Set<BlockPos> remnants) {
         Map<Long, List<Short>> sections = new HashMap<>();
         for (BlockPos pos : survivors) {
-            if (!hasDamage(pos)) continue;
-            short id = (short) VoxelBitMath.sectionLocalIndex(pos.getX() & 15, pos.getY() & 15, pos.getZ() & 15);
-            sections.computeIfAbsent(SectionPos.asLong(pos), key -> new ArrayList<>()).add(id);
+            if (!remnants.contains(pos) && hasDamage(pos)) {
+                sections.computeIfAbsent(SectionPos.asLong(pos), k -> new ArrayList<>()).add(targetIndex(pos, false));
+            }
         }
-        sections.values().forEach(list -> list.sort(Short::compare));
+        for (BlockPos pos : remnants) {
+            sections.computeIfAbsent(SectionPos.asLong(pos), k -> new ArrayList<>()).add(targetIndex(pos, true));
+        }
+        sections.values().forEach(list -> list.sort(Comparator.comparingInt(i -> i & 4095)));
         return sections;
     }
 
@@ -1059,6 +1015,7 @@ public final class LevelVoxelDamageManager {
         }
         int affected = 0, carved = 0, collapsed = 0;
         Set<BlockPos> handled = new HashSet<>();
+        Set<BlockPos> remnants = new HashSet<>();
         List<BlockPos> survivors = new ArrayList<>();
         List<BlockPos> collapsedPositions = new ArrayList<>();
         for (Target target : targets) {
@@ -1070,7 +1027,7 @@ public final class LevelVoxelDamageManager {
                 continue;
             }
             int blockScorch = VoxelCarveMath.radialScorchLevel(field.origin(), pos, profile.quantizedScorch());
-            int outcome = applyDeltaToBlock(chunk, pos, target.state, target.delta, settings, false, blockScorch);
+            int outcome = applyDeltaToBlock(chunk, pos, target.state, target.delta, settings, remnants, blockScorch);
             if (outcome == 0) continue;
             handled.add(pos);
             affected++;
@@ -1082,10 +1039,10 @@ public final class LevelVoxelDamageManager {
                 survivors.add(pos);
             }
         }
-        PruneBatchResult prune = pruneFloatingBatch(survivors, settings, field.assumeEmpty());
+        PruneBatchResult prune = pruneFloatingBatch(survivors, settings, remnants, field.assumeEmpty());
         collapsedPositions.addAll(prune.collapsedPositions);
         byte styleByte = profile.packStyleByte();
-        survivingSections(survivors).forEach((section, list) -> {
+        replaySections(survivors, remnants).forEach((section, list) -> {
             short[] indices = toShortArray(list);
             enqueueClientOp(section, new SectionVoxelOpsPayload.Op.FieldCarve(field, profile.roughness(),
                 profile.seed(), indices, styleByte, profile.surface(), profile.impactEffects(), prune.forSection(section, indices)));
@@ -1283,6 +1240,8 @@ public final class LevelVoxelDamageManager {
         VoxelDamageSettings.Snapshot settings = VoxelDamageSettings.current();
         LinkedHashMap<VoxelCarveOpMeta, LinkedHashSet<BlockPos>> groupedOps = new LinkedHashMap<>();
         LinkedHashSet<BlockPos> survivedAll = new LinkedHashSet<>();
+        Set<BlockPos> remnants = new HashSet<>();
+        Set<BlockPos> snapshotOnly = new HashSet<>();
 
         PendingBlockCarve edit;
         while ((edit = pendingDeltas.poll()) != null) {
@@ -1297,19 +1256,23 @@ public final class LevelVoxelDamageManager {
             if (currentState == null || !currentState.equals(edit.expectedState())) continue;
             if (!isBlockCarvable(level, pos, currentState)) continue;
             boolean hasOp = edit.opMeta() != null;
-            // A replayable edit must persist the same scorch value the client will decode.
+            // 可重放的操作持久化客户端解码出的焦黑强度。
             int scorch = hasOp ? VoxelCarveProfile.unpackScorchLevel(edit.opMeta().styleByte()) : edit.scorchLevel();
-            int outcome = applyDeltaToBlock(chunk, pos, currentState, edit.deltaMask(), settings, !hasOp, scorch);
-            if (outcome > 0) {
-                survivedAll.add(pos);
-                if (hasOp) {
-                    groupedOps.computeIfAbsent(edit.opMeta(), k -> new LinkedHashSet<>()).add(pos);
-                }
+            boolean replayable = hasOp && !snapshotOnly.contains(pos);
+            int outcome = applyDeltaToBlock(chunk, pos, currentState, edit.deltaMask(), settings,
+                replayable ? remnants : null, scorch);
+            if (!hasOp && outcome != 0) snapshotOnly.add(pos);
+            if (outcome > 0) survivedAll.add(pos);
+            if (replayable && (outcome > 0 || remnants.contains(pos))) {
+                groupedOps.computeIfAbsent(edit.opMeta(), k -> new LinkedHashSet<>()).add(pos);
             }
         }
 
-        PruneBatchResult prune = pruneFloatingBatch(List.copyOf(survivedAll), settings);
-        // Several primitive deltas can hit one cell before the drain. Prune only after the last group.
+        PruneBatchResult prune = pruneFloatingBatch(List.copyOf(survivedAll), settings, remnants, Set.of());
+        for (BlockPos pos : snapshotOnly) {
+            if (remnants.remove(pos)) enqueueClientClear(pos);
+        }
+        // 同一格可以被多组操作命中，剪枝与坍塌只作用于最后一组。
         Map<BlockPos, VoxelCarveOpMeta> lastGroup = new HashMap<>();
         groupedOps.forEach((meta, positions) -> positions.forEach(pos -> lastGroup.put(pos, meta)));
 
@@ -1317,16 +1280,16 @@ public final class LevelVoxelDamageManager {
             VoxelCarveOpMeta meta = entry.getKey();
             Long2ObjectOpenHashMap<ArrayList<Short>> secMap = new Long2ObjectOpenHashMap<>();
             for (BlockPos pos : entry.getValue()) {
-                if (!hasDamage(pos)) continue;
+                if (snapshotOnly.contains(pos) || (!hasDamage(pos) && !remnants.contains(pos))) continue;
                 long secLong = SectionPos.asLong(pos);
-                short localIdx = (short) VoxelBitMath.sectionLocalIndex(pos.getX() & 15, pos.getY() & 15, pos.getZ() & 15);
+                short localIdx = targetIndex(pos, remnants.contains(pos) && meta == lastGroup.get(pos));
                 secMap.computeIfAbsent(secLong, k -> new ArrayList<>(4)).add(localIdx);
             }
             ObjectIterator<Long2ObjectMap.Entry<ArrayList<Short>>> secIt = secMap.long2ObjectEntrySet().fastIterator();
             while (secIt.hasNext()) {
                 Long2ObjectMap.Entry<ArrayList<Short>> e = secIt.next();
                 ArrayList<Short> list = e.getValue();
-                list.sort(Short::compare);
+                list.sort(Comparator.comparingInt(i -> i & 4095));
                 short[] indices = new short[list.size()];
                 for (int i = 0; i < list.size(); i++) indices[i] = list.get(i);
 
@@ -1334,9 +1297,7 @@ public final class LevelVoxelDamageManager {
                 SectionPos sec = SectionPos.of(e.getLongKey());
                 for (int i = 0; i < indices.length; i++) {
                     if (support[i] == null) continue;
-                    int idx = indices[i];
-                    BlockPos pos = new BlockPos(sec.minBlockX() + (idx & 15), sec.minBlockY() + (idx >> 4 & 15),
-                        sec.minBlockZ() + (idx >> 8));
+                    BlockPos pos = targetPos(sec, indices[i]);
                     if (lastGroup.get(pos) != meta) support[i] = null;
                 }
                 SectionVoxelOpsPayload.Op op;
@@ -1865,9 +1826,19 @@ public final class LevelVoxelDamageManager {
 
     // ==================== 内部实现 ====================
 
+    /**
+     * 服务端主线程将球形雕刻限定在一格内。
+     * @param pos 方块坐标，可传入可变游标
+     * @param center 球心世界坐标，单位为格
+     * @param radius 量化后的半径，单位为格
+     * @param profile 切面及视觉参数
+     * @param settings 本批服务端设置
+     * @param remnants 接收带残量的坍塌位置
+     * @return 本次削除量，坍塌时取负，无变化为零
+     */
     private int carveSphereSingleBlock(
         BlockPos pos, Vec3 center, float radius, VoxelCarveProfile profile,
-        VoxelDamageSettings.Snapshot settings, boolean recordFallbackClientDirty
+        VoxelDamageSettings.Snapshot settings, Set<BlockPos> remnants
     ) {
         LevelChunk chunk = getLoadedChunk(pos.getX() >> 4, pos.getZ() >> 4);
         if (chunk == null) return 0;
@@ -1880,12 +1851,24 @@ public final class LevelVoxelDamageManager {
             pos, solidEntry.mask, existing != null ? existing.carvedMask : null, null, center, radius, profile
         );
         if (delta == null) return 0;
-        return applyDeltaToBlock(chunk, pos.immutable(), state, delta, settings, recordFallbackClientDirty, profile.quantizedScorch());
+        return applyDeltaToBlock(chunk, pos.immutable(), state, delta, settings, remnants, profile.quantizedScorch());
     }
 
+    /**
+     * 服务端主线程将变径通道的雕刻限定在一格内。
+     * @param pos 方块坐标，可传入可变游标
+     * @param start 通道起点的世界坐标，单位为格
+     * @param end 通道终点的世界坐标，单位为格
+     * @param startRadius 起点半径，单位为格
+     * @param endRadius 终点半径，单位为格
+     * @param profile 切面及视觉参数
+     * @param settings 本批服务端设置
+     * @param remnants 接收带残量的坍塌位置
+     * @return 本次削除量，坍塌时取负，无变化为零
+     */
     private int carveConeSingleBlock(
         BlockPos pos, Vec3 start, Vec3 end, float startRadius, float endRadius, VoxelCarveProfile profile,
-        VoxelDamageSettings.Snapshot settings, boolean recordFallbackClientDirty
+        VoxelDamageSettings.Snapshot settings, Set<BlockPos> remnants
     ) {
         LevelChunk chunk = getLoadedChunk(pos.getX() >> 4, pos.getZ() >> 4);
         if (chunk == null) return 0;
@@ -1898,12 +1881,23 @@ public final class LevelVoxelDamageManager {
             pos, solidEntry.mask, existing != null ? existing.carvedMask : null, null, start, end, startRadius, endRadius, profile
         );
         if (delta == null) return 0;
-        return applyDeltaToBlock(chunk, pos.immutable(), state, delta, settings, recordFallbackClientDirty, profile.quantizedScorch());
+        return applyDeltaToBlock(chunk, pos.immutable(), state, delta, settings, remnants, profile.quantizedScorch());
     }
 
+    /**
+     * 服务端主线程合并本次削除并决定整格终态。
+     * @param chunk 已加载的目标区块
+     * @param pos 方块世界坐标
+     * @param state 计算增量时的方块状态
+     * @param deltaMask 本次挖除位图
+     * @param settings 战损设置
+     * @param remnants 记录可重放的残量坍塌格，空值表示只同步快照
+     * @param scorchLevel 焦黑强度，范围 0 至 15
+     * @return 本次削除数，坍塌时取负，无变化为零
+     */
     private int applyDeltaToBlock(
         LevelChunk chunk, BlockPos pos, BlockState state, long[] deltaMask,
-        VoxelDamageSettings.Snapshot settings, boolean recordFallbackClientDirty, int scorchLevel
+        VoxelDamageSettings.Snapshot settings, @Nullable Set<BlockPos> remnants, int scorchLevel
     ) {
         VoxelSolidMaskCache.Entry solidEntry = VoxelSolidMaskCache.get(state);
         if (solidEntry.solidCount <= 0) return 0;
@@ -1957,7 +1951,13 @@ public final class LevelVoxelDamageManager {
             }
             chunk.setUnsaved(true);
             notifyServerDamageChanged(secPos);
-            enqueueClientClear(pos);
+            if (remaining == 0) {
+                enqueueClientOp(secPos.asLong(), new SectionVoxelOpsPayload.Op.ClearBlocks(new short[]{targetIndex(pos, true)}));
+            } else if (remnants != null) {
+                remnants.add(pos.immutable());
+            } else {
+                enqueueClientClear(pos);
+            }
             if (settings.dropItemsOnCollapse()) {
                 level.destroyBlock(pos, true);
             } else {
@@ -1990,12 +1990,34 @@ public final class LevelVoxelDamageManager {
         }
 
         chunk.setUnsaved(true);
-        if (recordFallbackClientDirty) {
+        if (remnants == null) {
             markDirtyBlock(pos);
         } else {
             notifyServerDamageChanged(secPos);
         }
         return newlyCarved;
+    }
+
+    /**
+     * 服务端主线程编码区段内的位置及终态。
+     * @param pos 目标世界坐标
+     * @param collapse 是否在本次操作中坍塌
+     * @return 位置占低 12 位的操作目标
+     */
+    private static short targetIndex(BlockPos pos, boolean collapse) {
+        int id = VoxelBitMath.sectionLocalIndex(pos.getX() & 15, pos.getY() & 15, pos.getZ() & 15);
+        return (short) (id | (collapse ? COLLAPSE : 0));
+    }
+
+    /**
+     * 服务端主线程还原操作目标的世界坐标。
+     * @param sec 所属区段
+     * @param id 含终态标记的区段内索引
+     * @return 以格为单位的绝对坐标
+     */
+    private static BlockPos targetPos(SectionPos sec, int id) {
+        return new BlockPos(sec.minBlockX() + (id & 15), sec.minBlockY() + ((id >>> 4) & 15),
+            sec.minBlockZ() + ((id >>> 8) & 15));
     }
 
     private record PruneBatchResult(
@@ -2004,14 +2026,20 @@ public final class LevelVoxelDamageManager {
         Map<BlockPos, VoxelPruneSupport> support,
         List<BlockPos> collapsedPositions
     ) {
+        private static final PruneBatchResult EMPTY = new PruneBatchResult(0, 0, Map.of(), List.of());
+
+        /**
+         * 服务端主线程按封包次序提取剪枝支撑。
+         * @param section 区段坐标
+         * @param indices 带终态位的区段内目标
+         * @return 与目标一一对应的支撑，未剪枝的目标对应空值
+         */
         VoxelPruneSupport[] forSection(long section, short[] indices) {
             VoxelPruneSupport[] result = new VoxelPruneSupport[indices.length];
             if (!support.isEmpty()) {
                 SectionPos sec = SectionPos.of(section);
                 for (int i = 0; i < indices.length; i++) {
-                    int id = indices[i];
-                    BlockPos pos = new BlockPos(sec.minBlockX() + (id & 15), sec.minBlockY() + (id >> 4 & 15),
-                        sec.minBlockZ() + (id >> 8));
+                    BlockPos pos = targetPos(sec, indices[i]);
                     result[i] = support.get(pos);
                 }
             }
@@ -2084,13 +2112,17 @@ public final class LevelVoxelDamageManager {
         return state.is(BlockTags.ICE) || state.is(BlockTags.SNOW) || state.is(BlockTags.LEAVES);
     }
 
-    private PruneBatchResult pruneFloatingBatch(List<BlockPos> positions, VoxelDamageSettings.Snapshot settings) {
-        return pruneFloatingBatch(positions, settings, Set.of());
-    }
-
-    // All raw holes and primary collapses are visible. No prune delta is published while sampling.
+    /**
+     * 服务端主线程统一采样直接雕刻后的六邻域，采样结束后提交悬空剪枝。
+     * @param positions 本次直接雕刻后尚存的目标
+     * @param settings 当前战损设置
+     * @param remnants 接收剪枝导致的残量坍塌格
+     * @param assumeEmpty 调用方负责整格清空的虚拟空腔
+     * @return 额外削除量、坍塌位置及重放所需支撑信息
+     */
     private PruneBatchResult pruneFloatingBatch(List<BlockPos> positions, VoxelDamageSettings.Snapshot settings,
-                                                 Set<BlockPos> assumeEmpty) {
+                                                Set<BlockPos> remnants, Set<BlockPos> assumeEmpty) {
+        if (positions.isEmpty()) return PruneBatchResult.EMPTY;
         record Pending(BlockPos pos, LevelChunk chunk, BlockState state, BlockVoxelDamage damage,
                        long[] delta, VoxelPruneSupport support) {}
         List<Pending> pending = new ArrayList<>();
@@ -2114,18 +2146,19 @@ public final class LevelVoxelDamageManager {
             VoxelPruneSupport support = VoxelPruneSupport.capture(solid, damage.carvedMask, neighbors, extra);
             pending.add(new Pending(pos, chunk, state, damage, extra, support));
         }
+        if (pending.isEmpty()) return PruneBatchResult.EMPTY;
         int pruned = 0, collapsed = 0;
         Map<BlockPos, VoxelPruneSupport> supports = new HashMap<>();
         List<BlockPos> collapsedPositions = new ArrayList<>();
         for (Pending edit : pending) {
             if (getExistingDamage(edit.chunk, edit.pos.asLong()) != edit.damage) continue;
-            int outcome = applyDeltaToBlock(edit.chunk, edit.pos, edit.state, edit.delta, settings, false, 0);
+            int outcome = applyDeltaToBlock(edit.chunk, edit.pos, edit.state, edit.delta, settings, remnants, 0);
             pruned += Math.abs(outcome);
             if (outcome < 0) {
                 collapsed++;
                 collapsedPositions.add(edit.pos);
             }
-            if (outcome > 0) supports.put(edit.pos, edit.support);
+            if (outcome > 0 || remnants.contains(edit.pos)) supports.put(edit.pos, edit.support);
         }
         return new PruneBatchResult(pruned, collapsed, supports, collapsedPositions);
     }

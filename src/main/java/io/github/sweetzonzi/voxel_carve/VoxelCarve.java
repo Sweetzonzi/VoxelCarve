@@ -1,6 +1,8 @@
 package io.github.sweetzonzi.voxel_carve;
 
 import io.github.sweetzonzi.voxel_carve.client.VoxelCarveClient;
+import io.github.sweetzonzi.voxel_carve.compat.yuushya.YuushyaExclusionPack;
+import io.github.sweetzonzi.voxel_carve.compat.yuushya.YuushyaPartBlock;
 import io.github.sweetzonzi.voxel_carve.config.VoxelCarveClientConfig;
 import io.github.sweetzonzi.voxel_carve.config.VoxelCarveServerConfig;
 import io.github.sweetzonzi.voxel_carve.core.ChunkVoxelDamage;
@@ -63,7 +65,7 @@ public final class VoxelCarve {
         );
 
     /**
-     * NeoForge 模组入口构造方法，由 FML 加载器反射调用。
+     * NeoForge 加载线程通过 FML 构造模组入口并注册可选兼容。
      *
      * @param modEventBus  模组生命周期事件总线
      * @param modContainer 当前模组容器（用于注册服务端与客户端配置）
@@ -77,6 +79,10 @@ public final class VoxelCarve {
 
         NeoForge.EVENT_BUS.register(TerrainVoxelDamageEvents.class);
 
+        if (ModList.get().isLoaded("yuushya")) {
+            YuushyaPartBlock.register(modEventBus);
+            modEventBus.addListener(YuushyaExclusionPack::register);
+        }
         if (FMLEnvironment.dist == Dist.CLIENT) {
             VoxelCarveClient.init(modEventBus);
         }
@@ -90,8 +96,12 @@ public final class VoxelCarve {
         }
     }
 
+    /**
+     * 加载线程注册战损快照与操作包。通信双方需要共同识别目标索引的终态位。
+     * @param event NeoForge 网络注册事件
+     */
     private void onRegisterPayloads(RegisterPayloadHandlersEvent event) {
-        PayloadRegistrar registrar = event.registrar("6");
+        PayloadRegistrar registrar = event.registrar("7");
         registrar.playToClient(
             SectionVoxelDamagePayload.TYPE,
             SectionVoxelDamagePayload.STREAM_CODEC,

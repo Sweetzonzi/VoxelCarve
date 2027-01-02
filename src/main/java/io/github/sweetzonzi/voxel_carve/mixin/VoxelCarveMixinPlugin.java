@@ -27,9 +27,18 @@ public final class VoxelCarveMixinPlugin implements IMixinConfigPlugin {
         return null;
     }
 
+    /**
+     * 加载线程按模组 ID 筛选可选集成，避免解析缺失的类型。
+     * @param targetClassName 目标类全名
+     * @param mixinClassName 注入类全名
+     * @return 可选依赖存在或属于通用注入时为真
+     */
     @Override
     public boolean shouldApplyMixin(String targetClassName, String mixinClassName) {
-        if (mixinClassName != null && mixinClassName.contains(SABLE_MIXIN_SEGMENT)) {
+        if (mixinClassName == null) return true;
+        if (mixinClassName.contains(".compat.physicsmod.")) return isModLoaded("physicsmod");
+        if (mixinClassName.contains(".compat.yuushya.")) return isModLoaded("yuushya");
+        if (mixinClassName.contains(SABLE_MIXIN_SEGMENT)) {
             return isModLoaded("sable");
         }
         return true;

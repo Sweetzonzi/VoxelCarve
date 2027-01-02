@@ -1,5 +1,6 @@
 package io.github.sweetzonzi.voxel_carve.client;
 
+import io.github.sweetzonzi.voxel_carve.client.yuushya.YuushyaLocalModel;
 import net.minecraft.client.renderer.block.BlockModelShaper;
 import net.minecraft.client.resources.model.BakedModel;
 import net.minecraft.client.resources.model.ModelResourceLocation;
@@ -9,6 +10,7 @@ import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.RenderShape;
 import net.minecraft.world.level.block.state.BlockState;
 import net.neoforged.bus.api.IEventBus;
+import net.neoforged.fml.ModList;
 import net.neoforged.neoforge.client.event.ModelEvent;
 import net.neoforged.neoforge.client.event.RegisterClientReloadListenersEvent;
 import net.neoforged.neoforge.common.NeoForge;
@@ -49,10 +51,13 @@ public final class VoxelCarveClient {
     }
 
     /**
-     * 遍历已注册方块的每个 {@link RenderShape#MODEL} 方块状态，按 {@link BlockModelShaper#stateToModelLocation}
+     * 模型烘焙线程遍历已注册方块的每个 {@link RenderShape#MODEL} 方块状态，按 {@link BlockModelShaper#stateToModelLocation}
      * 精准包装为 {@link VoxelDamageBakedModel}（跳过空气、方块实体特殊渲染器、物品与独立模型）。
+     * @param event 当前资源重载的模型集合
      */
     private static void onModifyBakingResult(ModelEvent.ModifyBakingResult event) {
+        boolean yuushya = ModList.get().isLoaded("yuushya");
+        if (yuushya) YuushyaLocalModel.splitColumns(event);
         Map<ModelResourceLocation, BakedModel> bakedModels = event.getModels();
         IdentityHashMap<BakedModel, VoxelDamageBakedModel> sharedWrappers = new IdentityHashMap<>();
 
@@ -67,5 +72,6 @@ public final class VoxelCarveClient {
                 bakedModels.put(loc, sharedWrappers.computeIfAbsent(original, VoxelDamageBakedModel::new));
             }
         }
+        if (yuushya) YuushyaLocalModel.onBake(event);
     }
 }

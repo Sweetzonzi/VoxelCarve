@@ -12,9 +12,13 @@
     "PistonBaseBlockMixin",
     "PistonMovingBlockEntityMixin",
     "ServerLevelVoxelDamageMixin",
-    "compat.sable.SableSubLevelAssemblyMixin"
+    "compat.sable.SableSubLevelAssemblyMixin",
+    "compat.yuushya.YuushyaCollisionMixin",
+    "compat.yuushya.YuushyaPlacementMixin",
+    "compat.yuushya.YuushyaRemovalMixin"
   ],
   "client": [
+    "compat.physicsmod.PhysicsUpdaterMixin",
     "client.LevelRendererHeatMixin"
   ],
   "injectors": {

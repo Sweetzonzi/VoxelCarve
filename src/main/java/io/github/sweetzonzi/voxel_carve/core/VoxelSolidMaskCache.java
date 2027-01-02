@@ -4,13 +4,17 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.EmptyBlockGetter;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.shapes.ArrayVoxelShape;
+import net.minecraft.world.phys.shapes.BitSetDiscreteVoxelShape;
 import net.minecraft.world.phys.shapes.CollisionContext;
 import net.minecraft.world.phys.shapes.VoxelShape;
 import org.jetbrains.annotations.NotNull;
 
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.stream.IntStream;
 
 /**
  * 全局共享的 {@code BlockState -> 16³ 原始实心掩码} 与 {@code 2×2×2 原始半格象限计数} 缓存。
@@ -93,6 +97,47 @@ public final class VoxelSolidMaskCache {
         CACHE.clear();
     }
 
+    /**
+     * 资源加载线程将单格的 16³ 材料同时烘焙为碰撞形状和战损基底。相同形状可由多个状态共享。
+     * @param material 按 x + 16y + 256z 寻址的本格实心体素，范围 0 至 4095
+     * @return 持有独立材料快照的碰撞形状
+     */
+    public static VoxelShape gridShape(BitSet material) {
+        if (material.length() > VoxelBitMath.VOXEL_COUNT) throw new IllegalArgumentException("Grid exceeds 16³");
+        var cells = new BitSetDiscreteVoxelShape(16, 16, 16);
+        for (int i = material.nextSetBit(0); i >= 0; i = material.nextSetBit(i + 1)) {
+            cells.fill(i & 15, (i >> 4) & 15, i >> 8);
+        }
+        return new GridShape(cells, material);
+    }
+
+    private static final class GridShape extends ArrayVoxelShape {
+        private static final double[] COORDS = IntStream.rangeClosed(0, 16).mapToDouble(i -> i / 16.0).toArray();
+        private final Entry entry;
+
+        /**
+         * 资源加载线程保留精确掩码，仅整象限构成的模型参与半格碰撞更新。
+         * @param cells Minecraft 坐标顺序的碰撞网格
+         * @param material 相同几何的战损位图
+         */
+        private GridShape(BitSetDiscreteVoxelShape cells, BitSet material) {
+            super(cells, COORDS, COORDS, COORDS);
+            long[] mask = Arrays.copyOf(material.toLongArray(), VoxelBitMath.WORD_COUNT);
+            int[] counts = VoxelHalfCollision.countOctants(mask);
+            int halves = 0;
+            for (int i = 0; i < counts.length; i++) {
+                if (counts[i] == 0) continue;
+                if (counts[i] != 512) {
+                    halves = HALF_VOXEL_NONE;
+                    break;
+                }
+                halves |= 1 << i;
+            }
+            entry = new Entry(mask, material.cardinality(), false, halves,
+                    halves == HALF_VOXEL_NONE ? EMPTY_OCTANT_COUNTS : counts);
+        }
+    }
+
     private static Entry compute(BlockState state) {
         if (state.isAir()) return EMPTY_ENTRY;
         if (state.isCollisionShapeFullBlock(EmptyBlockGetter.INSTANCE, BlockPos.ZERO)) {
@@ -100,6 +145,7 @@ public final class VoxelSolidMaskCache {
         }
         VoxelShape shape = state.getCollisionShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO, CollisionContext.empty());
         if (shape.isEmpty()) return EMPTY_ENTRY;
+        if (shape instanceof GridShape grid) return grid.entry;
         List<AABB> aabbs = shape.toAabbs();
         long[] mask = VoxelBitMath.rasterizeAabbs(aabbs);
         if (mask == VoxelBitMath.EMPTY_MASK) return EMPTY_ENTRY;

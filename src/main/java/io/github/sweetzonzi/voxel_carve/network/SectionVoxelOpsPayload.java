@@ -51,7 +51,7 @@ public record SectionVoxelOpsPayload(
 
         /** 共用的离散几何与修剪输入。 */
         sealed interface Carve extends Op permits PerBlockSphere, ConeCarve, FieldCarve, SurfaceStroke, PatchCarve {
-            /** 区段局部索引。
+            /** 区段局部索引，低 12 位为位置，{@link SectionVoxelOpsPayload#COLLAPSE} 表示重放后坍塌。
              * @return 区段局部索引
              */
             short[] localIndices();
@@ -88,7 +88,7 @@ public record SectionVoxelOpsPayload(
         }
 
         /**
-         * 只编码本区段幸存块使用的共享角点。
+         * 按区段编码存活格及残量坍塌格共用的角点。
          * @param field 离散几何
          * @param roughness 扰动强度
          * @param seed 世界空间种子
@@ -109,7 +109,7 @@ public record SectionVoxelOpsPayload(
         }
 
         /**
-         * 区段内幸存方块共用一份凸多边形刮面。
+         * 区段内目标格共用一份凸多边形刮面。
          * @param patch 定点外轮廓与深度
          * @param roughness 边缘扰动强度
          * @param seed 世界空间种子
@@ -173,7 +173,7 @@ public record SectionVoxelOpsPayload(
         /**
          * 批量清除指定方块的微体素损伤记录（每块仅 2 字节）。
          *
-         * @param localIndices 待清除方块在 Section 内的局部索引数组（范围 {@code 0..4095}）
+         * @param localIndices 低 12 位为待清除的位置，材料耗尽时附带 {@link SectionVoxelOpsPayload#COLLAPSE}
          */
         record ClearBlocks(short[] localIndices) implements Op {}
 
@@ -214,7 +214,7 @@ public record SectionVoxelOpsPayload(
          * @param originZ        公共球心/爆心世界 Z 坐标（单位：米）
          * @param roughness      边缘毛刺强度，范围 {@code [0, 1]}
          * @param seed           世界空间噪声种子
-         * @param localIndices   受影响方块在 Section 内的局部索引数组（范围 {@code 0..4095}）
+         * @param localIndices   目标数组，低 12 位为区段内位置，最高位为坍塌标记
          * @param quantizedRadii 与 {@code localIndices} 等长的 16 位量化半径数组（{@code 0.5mm} 精度）
          * @param surface 几何切面
          * @param impactEffects 命中声与碎屑设置
@@ -291,7 +291,7 @@ public record SectionVoxelOpsPayload(
          * @param endRadius    终点截面半径（单位：米）
          * @param roughness    边缘毛刺强度，范围 {@code [0, 1]}
          * @param seed         世界空间噪声种子
-         * @param localIndices 受影响方块在 Section 内的局部索引数组（范围 {@code 0..4095}）
+         * @param localIndices 目标数组，低 12 位为区段内位置，最高位为坍塌标记
          * @param surface 几何切面
          * @param impactEffects 命中声与碎屑设置
          * @param supports 每块的修剪支撑输入
@@ -405,6 +405,9 @@ public record SectionVoxelOpsPayload(
         if (first < ops.size()) batches.add(new SectionVoxelOpsPayload(section, List.copyOf(ops.subList(first, ops.size()))));
         return batches;
     }
+
+    /** 低 12 位编码格子，位 12、13 编码剪枝。位 15 在雕刻中表示残量坍塌，在清除中表示材料耗尽。 */
+    public static final int COLLAPSE = 0x8000;
 
     private static final int KIND_CLEAR = 0;
     private static final int KIND_PER_BLOCK_SPHERE = 1;
@@ -526,8 +529,9 @@ public record SectionVoxelOpsPayload(
                                                VoxelPruneSupport[] supports) {
         short[] ids = new short[supports.length];
         for (int i = 0; i < ids.length; i++) {
-            int id = ids[i] = readTarget(buf, supports, i);
-            if ((i > 0 && id <= ids[i - 1]) || !s.overlaps(section.minBlockX() + (id & 15),
+            ids[i] = readTarget(buf, supports, i);
+            int id = ids[i] & 4095;
+            if ((i > 0 && id <= (ids[i - 1] & 4095)) || !s.overlaps(section.minBlockX() + (id & 15),
                 section.minBlockY() + ((id >> 4) & 15), section.minBlockZ() + (id >> 8))) {
                 throw new IllegalArgumentException("Invalid surface target");
             }
@@ -535,12 +539,17 @@ public record SectionVoxelOpsPayload(
         return ids;
     }
 
-    // Four high index bits were unused. The common cases add no bytes per block.
+    /**
+     * 网络线程在位置高位合并终态与剪枝信息，复杂支撑紧跟在索引后。
+     * @param buf 输出缓冲区
+     * @param op 当前雕刻指令
+     * @param i 目标在指令中的序号
+     */
     private static void writeTarget(FriendlyByteBuf buf, Op.Carve op, int i) {
         VoxelPruneSupport support = op.supports()[i];
         int tag = support == null ? 0 : support.present() == 0 ? 1
             : support.present() == 63 && support.partial() == 0 ? 2 : 3;
-        buf.writeShort((op.localIndices()[i] & 4095) | tag << 12);
+        buf.writeShort((op.localIndices()[i] & (4095 | COLLAPSE)) | tag << 12);
         if (tag == 3) {
             buf.writeByte(support.present());
             buf.writeByte(support.partial());
@@ -548,9 +557,16 @@ public record SectionVoxelOpsPayload(
         }
     }
 
+    /**
+     * 网络线程解码目标和支撑，保留终态标志并拒绝未定义的剪枝模式。
+     * @param buf 输入缓冲区
+     * @param supports 本条指令的剪枝支撑输出
+     * @param i 当前目标序号
+     * @return 低 12 位为位置，最高位为坍塌标记
+     */
     private static short readTarget(FriendlyByteBuf buf, VoxelPruneSupport[] supports, int i) {
         int raw = buf.readUnsignedShort();
-        supports[i] = switch (raw >>> 12) {
+        supports[i] = switch ((raw & ~COLLAPSE) >>> 12) {
             case 0 -> null;
             case 1 -> VoxelPruneSupport.ISOLATED;
             case 2 -> VoxelPruneSupport.FULL;
@@ -563,7 +579,7 @@ public record SectionVoxelOpsPayload(
             }
             default -> throw new IllegalArgumentException("Unsupported prune mode");
         };
-        return (short) (raw & 4095);
+        return (short) (raw & (4095 | COLLAPSE));
     }
 
     private static int count(FriendlyByteBuf buf) {
@@ -600,7 +616,7 @@ public record SectionVoxelOpsPayload(
         BitSet seen = new BitSet(4913);
         for (int i = 0; i < op.localIndices.length; i++) {
             writeTarget(buf, op, i);
-            int id = op.localIndices[i];
+            int id = op.localIndices[i] & 4095;
             long packed = op.field.corners(target(section, id));
             for (int j = 0; j < 8; j++) {
                 int node = corner(id, j);
@@ -624,7 +640,8 @@ public record SectionVoxelOpsPayload(
         BitSet seen = new BitSet(4913);
         byte[] samples = new byte[4913];
         for (int i = 0; i < n; i++) {
-            int id = ids[i] = readTarget(buf, supports, i);
+            ids[i] = readTarget(buf, supports, i);
+            int id = ids[i] & 4095;
             targets.add(target(section, id));
             for (int j = 0; j < 8; j++) {
                 int node = corner(id, j);

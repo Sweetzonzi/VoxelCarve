@@ -27,3 +27,15 @@ type = "required"
 versionRange = "${minecraft_version_range}"
 ordering = "NONE"
 side = "BOTH"
+
+[[dependencies."${mod_id}"]]
+modId = "yuushya"
+type = "optional"
+ordering = "NONE"
+side = "BOTH"
+
+[[dependencies."${mod_id}"]]
+modId = "physicsmod"
+type = "optional"
+ordering = "NONE"
+side = "CLIENT"
