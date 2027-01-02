@@ -1,6 +1,7 @@
 package io.github.sweetzonzi.voxel_carve;
 
 import io.github.sweetzonzi.voxel_carve.api.TerrainVoxelDamage;
+import io.github.sweetzonzi.voxel_carve.api.VoxelSpace;
 import io.github.sweetzonzi.voxel_carve.api.VoxelSpaceProvider;
 import io.github.sweetzonzi.voxel_carve.core.VoxelSpaceRegistry;
 import net.minecraft.server.level.ServerLevel;
@@ -28,6 +29,25 @@ import static org.junit.jupiter.api.Assertions.*;
 class VoxelSpaceProviderTest {
 
     private final List<VoxelSpaceProvider> registered = new ArrayList<>();
+
+    /** 验证远端存储坐标、非均匀缩放与旋转的可逆性以及快照隔离（测试线程）。 */
+    @Test
+    void logicalPoseRoundTripsPositionsAndVectors() {
+        var pose = new VoxelSpaceProvider.RenderPose()
+            .setLocalPivot(-28669950.5, 128.5, 12290046.5)
+            .setWorldPos(17, 75, -11)
+            .setScale(0.5, 2, 3)
+            .setRotation(0, 1, 0, 1);
+        var space = new VoxelSpace((level, x, z) -> null, "test", new AABB(0, 0, -30, 30, 100, 0), pose);
+        pose.reset();
+        Vec3 local = new Vec3(-28669949.5, 128.75, 12290046.0);
+        Vec3 world = new Vec3(15.5, 75.5, -11.5);
+        assertEquals(0, world.distanceTo(space.toWorld(local)), 1e-8);
+        assertEquals(0, local.distanceTo(space.toLocal(world)), 1e-8);
+        Vec3 velocity = new Vec3(1, 0.25, -0.5);
+        assertEquals(0, new Vec3(-1.5, 0.5, -0.5).distanceTo(space.toWorldVector(velocity)), 1e-9);
+        assertEquals(0, velocity.distanceTo(space.toLocalVector(space.toWorldVector(velocity))), 1e-9);
+    }
 
     private VoxelSpaceProvider track(VoxelSpaceProvider provider) {
         registered.add(provider);

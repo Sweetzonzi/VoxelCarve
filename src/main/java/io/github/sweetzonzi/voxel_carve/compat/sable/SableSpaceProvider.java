@@ -2,10 +2,14 @@ package io.github.sweetzonzi.voxel_carve.compat.sable;
 
 import dev.ryanhcode.sable.api.sublevel.SubLevelContainer;
 import dev.ryanhcode.sable.companion.SableCompanion;
+import dev.ryanhcode.sable.companion.math.BoundingBox3d;
 import dev.ryanhcode.sable.companion.math.Pose3dc;
 import dev.ryanhcode.sable.sublevel.SubLevel;
+import io.github.sweetzonzi.voxel_carve.api.VoxelSpace;
 import io.github.sweetzonzi.voxel_carve.api.VoxelSpaceProvider;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -14,6 +18,7 @@ import org.joml.Vector3dc;
 
 import java.lang.ref.WeakReference;
 import java.util.UUID;
+import java.util.function.Consumer;
 
 /**
  * Sable（1.21.1）区块式子世界内置可选 {@link VoxelSpaceProvider} 实现（纯共通侧，零客户端类直接引用）。
@@ -39,6 +44,35 @@ final class SableSpaceProvider implements VoxelSpaceProvider {
 
     static void setClientPoseReader(@Nullable ClientRenderPoseReader reader) {
         clientPoseReader = reader;
+    }
+
+    @Override
+    public @Nullable VoxelSpace snapshot(ServerLevel level, Object key) {
+        SubLevel subLevel = key instanceof UUID id ? lookupSubLevel(level, id) : null;
+        return subLevel == null ? null : snapshotOf(subLevel);
+    }
+
+    @Override
+    public void collectIntersecting(ServerLevel level, AABB bounds, Consumer<VoxelSpace> result) {
+        var query = new BoundingBox3d(bounds.minX, bounds.minY, bounds.minZ, bounds.maxX, bounds.maxY, bounds.maxZ);
+        for (Object candidate : SableCompanion.INSTANCE.getAllIntersecting(level, query)) {
+            if (candidate instanceof SubLevel subLevel && subLevel.getLevel() == level && !subLevel.isRemoved()) {
+                result.accept(snapshotOf(subLevel));
+            }
+        }
+    }
+
+    /**
+     * 捕获子空间的逻辑变换和世界范围（服务端主线程）。
+     * @param subLevel 活动子空间
+     * @return 当前位姿快照
+     */
+    private VoxelSpace snapshotOf(SubLevel subLevel) {
+        RenderPose pose = new RenderPose();
+        copyPose3dcToRenderPose(subLevel.logicalPose(), pose);
+        var box = subLevel.boundingBox();
+        AABB bounds = new AABB(box.minX(), box.minY(), box.minZ(), box.maxX(), box.maxY(), box.maxZ());
+        return new VoxelSpace(this, subLevel.getUniqueId(), bounds, pose);
     }
 
     @Override

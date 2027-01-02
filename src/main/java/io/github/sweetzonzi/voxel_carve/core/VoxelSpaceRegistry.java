@@ -1,6 +1,7 @@
 package io.github.sweetzonzi.voxel_carve.core;
 
 import io.github.sweetzonzi.voxel_carve.VoxelCarve;
+import io.github.sweetzonzi.voxel_carve.api.VoxelSpace;
 import io.github.sweetzonzi.voxel_carve.api.VoxelSpaceProvider;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -11,7 +12,9 @@ import net.minecraft.world.phys.Vec3;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
+import java.util.ArrayList;
 import java.util.Collection;
+import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicLong;
@@ -45,6 +48,45 @@ public final class VoxelSpaceRegistry {
     ) {}
 
     private VoxelSpaceRegistry() {
+    }
+
+    /**
+     * 解析存储区块所属的逻辑空间（服务端主线程）。
+     * @param level 所在维度
+     * @param chunkX 存储区块 X
+     * @param chunkZ 存储区块 Z
+     * @return 活动空间快照，普通区块或查询失败时为空
+     */
+    public static @Nullable VoxelSpace snapshot(ServerLevel level, int chunkX, int chunkZ) {
+        ResolvedSpace owner = resolveChunkWithProvider(level, chunkX, chunkZ);
+        if (owner == null) return null;
+        Object key = getSpaceKeySafe(owner.transform());
+        if (key == null) return null;
+        try {
+            return owner.provider().snapshot(level, key);
+        } catch (RuntimeException | LinkageError e) {
+            logErrorRateLimited("snapshot", owner.provider(), e);
+            return null;
+        }
+    }
+
+    /**
+     * 收集相交空间并隔离平台查询异常（服务端主线程）。
+     * @param level 所在维度
+     * @param bounds 世界包围盒，单位格
+     * @return 查询成功的空间快照列表
+     */
+    public static List<VoxelSpace> intersecting(ServerLevel level, AABB bounds) {
+        if (PROVIDERS.isEmpty()) return List.of();
+        List<VoxelSpace> spaces = new ArrayList<>();
+        for (VoxelSpaceProvider provider : PROVIDERS) {
+            try {
+                provider.collectIntersecting(level, bounds, spaces::add);
+            } catch (RuntimeException | LinkageError e) {
+                logErrorRateLimited("collectIntersecting", provider, e);
+            }
+        }
+        return spaces;
     }
 
     /**
