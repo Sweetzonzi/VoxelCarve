@@ -13,9 +13,16 @@
     "PistonBaseBlockMixin",
     "PistonMovingBlockEntityMixin",
     "ServerLevelVoxelDamageMixin",
-    "compat.vs2.VS2RelocationUtilMixin"
+    "compat.vs2.VS2RelocationUtilMixin",
+    "compat.yuushya.YuushyaCollisionMixin",
+    "compat.yuushya.YuushyaPlacementMixin",
+    "compat.yuushya.YuushyaRemovalMixin"
   ],
   "client": [
+    "compat.physicsmod.PhysicsUpdaterMixin",
+    "compat.physicsmod.ClientExplosionHeatMixin",
+    "compat.physicsmod.PhysicsWorldHeatMixin",
+    "compat.physicsmod.PhysicsHeatRendererMixin",
     "client.LevelRendererHeatMixin"
   ],
   "injectors": {

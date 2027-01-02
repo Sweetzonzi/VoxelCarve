@@ -1,5 +1,7 @@
 package io.github.sweetzonzi.voxel_carve.client;
 
+import io.github.sweetzonzi.voxel_carve.client.physicsmod.DebrisHeatRenderer;
+import io.github.sweetzonzi.voxel_carve.client.yuushya.YuushyaLocalModel;
 import net.minecraft.client.renderer.block.BlockModelShaper;
 import net.minecraft.client.resources.model.BakedModel;
 import net.minecraft.client.resources.model.ModelResourceLocation;
@@ -13,6 +15,7 @@ import net.minecraftforge.client.event.ModelEvent;
 import net.minecraftforge.client.event.RegisterClientReloadListenersEvent;
 import net.minecraftforge.common.MinecraftForge;
 import net.minecraftforge.eventbus.api.IEventBus;
+import net.minecraftforge.fml.ModList;
 import org.jetbrains.annotations.NotNull;
 
 import java.util.IdentityHashMap;
@@ -30,12 +33,13 @@ public final class VoxelCarveClient {
     }
 
     /**
-     * 初始化 VoxelCarve 客户端组件（仅在客户端模组构造阶段调用）。
+     * 客户端模组构造阶段注册主线程处理器与渲染资源。
      *
      * @param modEventBus 模组事件总线，用于订阅 {@link ModelEvent.ModifyBakingResult}
      */
     public static void init(@NotNull IEventBus modEventBus) {
         ClientVoxelDamage.init();
+        if (ModList.get().isLoaded("physicsmod")) modEventBus.addListener(DebrisHeatRenderer::register);
         modEventBus.addListener(VoxelCarveClient::onModifyBakingResult);
         modEventBus.addListener(VoxelCarveClient::onRegisterReloadListeners);
         MinecraftForge.EVENT_BUS.register(ClientVoxelDamage.INSTANCE);
@@ -50,10 +54,13 @@ public final class VoxelCarveClient {
     }
 
     /**
-     * 遍历已注册方块的每个 {@link RenderShape#MODEL} 方块状态，按 {@link BlockModelShaper#stateToModelLocation}
+     * 模型烘焙线程遍历已注册方块的每个 {@link RenderShape#MODEL} 方块状态，按 {@link BlockModelShaper#stateToModelLocation}
      * 精准包装为 {@link VoxelDamageBakedModel}（跳过空气、方块实体特殊渲染器、物品与独立模型）。
+     * @param event 当前资源重载的模型集合
      */
     private static void onModifyBakingResult(ModelEvent.ModifyBakingResult event) {
+        boolean yuushya = ModList.get().isLoaded("yuushya");
+        if (yuushya) YuushyaLocalModel.splitColumns(event);
         Map<ResourceLocation, BakedModel> bakedModels = event.getModels();
         IdentityHashMap<BakedModel, VoxelDamageBakedModel> sharedWrappers = new IdentityHashMap<>();
 
@@ -68,5 +75,6 @@ public final class VoxelCarveClient {
                 bakedModels.put(loc, sharedWrappers.computeIfAbsent(original, VoxelDamageBakedModel::new));
             }
         }
+        if (yuushya) YuushyaLocalModel.onBake(event);
     }
 }

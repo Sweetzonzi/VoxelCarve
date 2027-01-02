@@ -1,6 +1,8 @@
 package io.github.sweetzonzi.voxel_carve;
 
 import io.github.sweetzonzi.voxel_carve.client.VoxelCarveClient;
+import io.github.sweetzonzi.voxel_carve.compat.yuushya.YuushyaExclusionPack;
+import io.github.sweetzonzi.voxel_carve.compat.yuushya.YuushyaPartBlock;
 import io.github.sweetzonzi.voxel_carve.config.VoxelCarveClientConfig;
 import io.github.sweetzonzi.voxel_carve.config.VoxelCarveServerConfig;
 import io.github.sweetzonzi.voxel_carve.core.TerrainVoxelDamageEvents;
@@ -41,7 +43,7 @@ public final class VoxelCarve {
     public static final Logger LOGGER = LoggerFactory.getLogger(MOD_ID);
 
     /**
-     * Forge 1.20.1 模组入口无参构造方法，由 FML 加载器反射调用。
+     * Forge 加载线程注册网络、配置与可选的 Yuushya 方块和数据包。
      */
     @SuppressWarnings("removal")
     public VoxelCarve() {
@@ -53,6 +55,10 @@ public final class VoxelCarve {
 
         MinecraftForge.EVENT_BUS.register(TerrainVoxelDamageEvents.class);
 
+        if (ModList.get().isLoaded("yuushya")) {
+            YuushyaPartBlock.register(modEventBus);
+            modEventBus.addListener(YuushyaExclusionPack::register);
+        }
         if (FMLEnvironment.dist == Dist.CLIENT) {
             VoxelCarveClient.init(modEventBus);
         }

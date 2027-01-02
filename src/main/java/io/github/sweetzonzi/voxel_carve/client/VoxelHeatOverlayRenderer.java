@@ -276,6 +276,66 @@ public final class VoxelHeatOverlayRenderer {
         return sum;
     }
 
+    /**
+     * 客户端主线程采样即将脱离的格子表面上尚未冷却的最热面片。
+     * @param pos 来源格子的存储坐标
+     * @param nowMs 当前时间，单位为毫秒
+     * @return 当前归一化温度，未受热时为零
+     */
+    public float temperatureAt(BlockPos pos, long nowMs) {
+        return copyHeat(pos, nowMs, null);
+    }
+
+    /**
+     * 客户端主线程将轴对齐热贴片的范围投影到其支撑体素。
+     * @param pos 方块存储坐标
+     * @param nowMs 采样时间，单位为毫秒
+     * @param out 碎片热场，空值表示只查询峰值
+     * @return 当前归一化余温，未受热时为零
+     */
+    public float copyHeat(BlockPos pos, long nowMs, @Nullable FragmentHeatField out) {
+        float peak = 0;
+        for (int i = 0; i < activeCount; i++) {
+            HotCarvePatch p = activePatches[i];
+            if (p.blockX != pos.getX() || p.blockY != pos.getY() || p.blockZ != pos.getZ()) continue;
+            float elapsed = (nowMs - p.spawnTimeMs) * 0.001f;
+            for (int j = 0; j < p.quadCount * FLOATS_PER_QUAD; j += FLOATS_PER_QUAD) {
+                var quad = p.quadData;
+                float t = coolingTemp(quad[j + 13], quad[j + 14], elapsed);
+                peak = Math.max(peak, t);
+                if (out == null || t <= 0) continue;
+                // 对角顶点给出面片在三个轴上的边界，法线轴两端重合。
+                int x0 = patchStart(quad[j], quad[j + 6]), x1 = patchEnd(quad[j], quad[j + 6]);
+                int y0 = patchStart(quad[j + 1], quad[j + 7]), y1 = patchEnd(quad[j + 1], quad[j + 7]);
+                int z0 = patchStart(quad[j + 2], quad[j + 8]), z1 = patchEnd(quad[j + 2], quad[j + 8]);
+                for (int z = z0; z <= z1; z++) for (int y = y0; y <= y1; y++) for (int x = x0; x <= x1; x++) {
+                    out.mark(VoxelBitMath.index(x, y, z), t);
+                }
+            }
+        }
+        return peak;
+    }
+
+    /**
+     * 客户端主线程读取贴片投影的首个支撑格。
+     * @param a 第一顶点轴坐标，单位为格
+     * @param b 对角顶点轴坐标，单位为格
+     * @return 首个体素坐标，范围 0 至 15
+     */
+    private static int patchStart(float a, float b) {
+        return a == b ? backingVoxelFromPlane(a) : clampCell(Math.round(Math.min(a, b) * 16));
+    }
+
+    /**
+     * 客户端主线程读取贴片投影的末个支撑格。
+     * @param a 第一顶点轴坐标，单位为格
+     * @param b 对角顶点轴坐标，单位为格
+     * @return 末个体素坐标，范围 0 至 15
+     */
+    private static int patchEnd(float a, float b) {
+        return a == b ? backingVoxelFromPlane(a) : clampCell(Math.round(Math.max(a, b) * 16) - 1);
+    }
+
     float maxInitialTempOfBlock(int blockX, int blockY, int blockZ) {
         float maxT = 0f;
         for (int i = 0; i < activeCount; i++) {

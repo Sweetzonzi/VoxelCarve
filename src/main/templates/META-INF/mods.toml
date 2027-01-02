@@ -24,3 +24,17 @@ mandatory=true
 versionRange="${minecraft_version_range}"
 ordering="NONE"
 side="BOTH"
+
+[[dependencies.${mod_id}]]
+modId="yuushya"
+mandatory=false
+versionRange="[0,)"
+ordering="NONE"
+side="BOTH"
+
+[[dependencies.${mod_id}]]
+modId="physicsmod"
+mandatory=false
+versionRange="[0,)"
+ordering="NONE"
+side="CLIENT"

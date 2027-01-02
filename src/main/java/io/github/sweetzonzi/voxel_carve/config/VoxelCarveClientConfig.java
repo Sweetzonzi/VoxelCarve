@@ -32,6 +32,9 @@ public final class VoxelCarveClientConfig {
      */
     public static final ForgeConfigSpec.BooleanValue DEFERRED_HEAT_SHADER;
 
+    /** 客户端每个游戏刻交给 Physics Mod 的战损碎块数上限，零表示关闭残量碎块。 */
+    public static final ForgeConfigSpec.IntValue MAX_PHYSICS_FRAGMENTS_PER_TICK;
+
     static {
         ForgeConfigSpec.Builder builder = new ForgeConfigSpec.Builder();
         builder.comment("Client rendering settings for VoxelCarve")
@@ -48,6 +51,10 @@ public final class VoxelCarveClientConfig {
         DEFERRED_HEAT_SHADER = builder
             .comment("Use screen-space deferred depth-unprojection shader for red-hot voxel glow (supports up to 16,384 hot blocks with zero CPU quad meshing; disable to fall back to the legacy 384-patch overlay; default: true)")
             .define("deferredHeatShader", true);
+
+        MAX_PHYSICS_FRAGMENTS_PER_TICK = builder
+            .comment("Maximum voxel damage fragments spawned by Physics Mod per client tick. Set to 0 to suppress these fragments.")
+            .defineInRange("maxPhysicsFragmentsPerTick", 256, 0, 4096);
 
         builder.pop();
         SPEC = builder.build();

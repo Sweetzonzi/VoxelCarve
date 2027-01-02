@@ -117,6 +117,14 @@ public final class VoxelCarveReplay {
     }
 
     /**
+     * 客户端主线程读取当前操作写入的热量，供地形和坍塌碎片重放。
+     * @return 归一化初温，零表示未受热
+     */
+    public float heat() {
+        return VoxelCarveProfile.unpackHeat(op.styleByte());
+    }
+
+    /**
      * 计算目标方块的确定性焦黑等级（零额外网络字节；{@link Op.FieldCarve} 带原点时按连续径向距离衰减）。
      *
      * @param pos 目标方块世界坐标

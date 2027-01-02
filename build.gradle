@@ -38,12 +38,9 @@ repositories {
             includeGroup 'com.sighs.autojs'
         }
     }
-    maven {
-        name = 'Modrinth'
-        url = 'https://api.modrinth.com/maven'
-        content {
-            includeGroup 'maven.modrinth'
-        }
+    exclusiveContent {
+        forRepository { maven { url = uri('https://api.modrinth.com/maven') } }
+        filter { includeGroup 'maven.modrinth' }
     }
     flatDir {
         name = 'LocalClientMods'
@@ -143,7 +140,26 @@ configurations {
 }
 obfuscation.createRemappingConfiguration(configurations.devClientMods)
 
+def withYuushya = providers.gradleProperty('withYuushya').map { it.toBoolean() }.getOrElse(false)
+if (withYuushya) {
+    sourceSets.main.java.srcDir 'src/yuushyaTest/java'
+}
+
 dependencies {
+    def yuushya = "maven.modrinth:yuushya-townscape:${yuushya_version_id}"
+    def architectury = "maven.modrinth:architectury-api:${architectury_version_id}"
+    def physicsMod = "maven.modrinth:physicsmod:${physicsmod_version_id}"
+    modCompileOnly yuushya
+    modCompileOnly architectury
+    modCompileOnly physicsMod
+    if (withYuushya) {
+        modRuntimeOnly yuushya
+        modRuntimeOnly architectury
+    }
+    if (providers.gradleProperty('withPhysicsMod').map { it.toBoolean() }.getOrElse(false)) {
+        modDevClientMods physicsMod
+    }
+
     compileOnly 'org.jetbrains:annotations:24.1.0'
     annotationProcessor 'org.spongepowered:mixin:0.8.5:processor'
 
