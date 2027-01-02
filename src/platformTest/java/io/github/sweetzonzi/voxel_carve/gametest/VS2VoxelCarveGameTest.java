@@ -4,6 +4,7 @@ import io.github.sweetzonzi.voxel_carve.VoxelCarve;
 import io.github.sweetzonzi.voxel_carve.api.TerrainVoxelDamage;
 import io.github.sweetzonzi.voxel_carve.api.VoxelCarveProfile;
 import io.github.sweetzonzi.voxel_carve.api.VoxelCarveResult;
+import io.github.sweetzonzi.voxel_carve.api.VoxelSpace;
 import io.github.sweetzonzi.voxel_carve.api.VoxelSpaceProvider;
 import io.github.sweetzonzi.voxel_carve.core.BlockVoxelDamage;
 import io.github.sweetzonzi.voxel_carve.core.LevelVoxelDamageManager;
@@ -479,5 +480,56 @@ public final class VS2VoxelCarveGameTest {
             }
         }
         return null;
+    }
+
+    /**
+     * 验证结构内细孔和相邻实心材料的世界射线命中（服务端主线程）。
+     * @param helper 游戏测试上下文
+     */
+    @GameTest(template = TEMPLATE, batch = "voxelCarveSpaceRay", timeoutTicks = 100)
+    public static void vs2WorldRayThroughTunnelHitsRearBlock(GameTestHelper helper) {
+        ServerLevel level = helper.getLevel();
+        BlockPos anchor = helper.absolutePos(new BlockPos(2, 4, 2));
+        BlockPos rear = anchor.south();
+        level.getChunkSource().addRegionTicket(TicketType.PORTAL, new ChunkPos(anchor), 2, anchor);
+        level.setBlockAndUpdate(anchor, Blocks.STONE.defaultBlockState());
+        level.setBlockAndUpdate(rear, Blocks.STONE.defaultBlockState());
+        ServerShip ship = ShipAssembler.assembleToShip(level, Set.of(anchor, rear), 1.0);
+        helper.assertTrue(ship != null, "必须成功组装双层靶板");
+        ship.setStatic(true);
+        ship.getActiveChunksSet().forEach((cx, cz) -> {
+            level.setChunkForced(cx, cz, true);
+            level.getChunk(cx, cz);
+        });
+        BlockPos storage = toShipBlockPos(ship, anchor);
+        helper.succeedWhen(() -> {
+            VoxelSpace space = VoxelSpace.at(level, storage);
+            helper.assertTrue(space != null && space.owns(level, storage), "活动空间必须能解析存储方块");
+            Vec3 tunnel = Vec3.atCenterOf(storage);
+            Vec3 start = space.toWorld(tunnel.add(0, 0, -1.0));
+            Vec3 end = space.toWorld(tunnel.add(0, 0, 2.0));
+            BlockHitResult limit = BlockHitResult.miss(end, Direction.NORTH, BlockPos.containing(end));
+            if (!TerrainVoxelDamage.hasDamage(level, storage)) {
+                BlockHitResult first = VoxelSpace.clipBefore(level, start, limit, state -> false);
+                helper.assertTrue(first.getType() == HitResult.Type.BLOCK && first.getBlockPos().equals(storage),
+                    "首次世界射线必须命中前板");
+                BlockHitResult closer = new BlockHitResult(start.lerp(end, 0.05), Direction.NORTH, anchor, false);
+                helper.assertTrue(VoxelSpace.clipBefore(level, start, closer, state -> false) == closer,
+                    "更近的地形碰撞必须优先于结构");
+                TerrainVoxelDamage.carveTunnel(level, tunnel.add(0, 0, -0.6), tunnel.add(0, 0, 0.6),
+                    0.15f, VoxelCarveProfile.CLEAN);
+            }
+            BlockHitResult second = VoxelSpace.clipBefore(level, start, limit, state -> false);
+            helper.assertTrue(second.getType() == HitResult.Type.BLOCK && second.getBlockPos().equals(storage.south()),
+                "世界射线必须穿过细孔并命中后板");
+            Vec3 offset = space.toWorldVector(new Vec3(0.36, 0, 0));
+            Vec3 sideEnd = end.add(offset);
+            BlockHitResult sideLimit = BlockHitResult.miss(sideEnd, Direction.NORTH, BlockPos.containing(sideEnd));
+            BlockHitResult side = VoxelSpace.clipBefore(level, start.add(offset), sideLimit, state -> false);
+            helper.assertTrue(side.getType() == HitResult.Type.BLOCK && side.getBlockPos().equals(storage),
+                "同一方块的孔旁实体材料必须拦截世界射线");
+            helper.assertTrue(VoxelSpace.clipBefore(level, start.add(offset), sideLimit, state -> true) == sideLimit,
+                "射线必须保留调用方指定的方块过滤规则");
+        });
     }
 }

@@ -10,6 +10,7 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.Collection;
+import java.util.function.Consumer;
 
 /**
  * 区块级非恒等空间映射提供者接口，通过 {@link TerrainVoxelDamage#registerSpaceProvider(VoxelSpaceProvider)} 注册。
@@ -62,6 +63,25 @@ public interface VoxelSpaceProvider {
      * @return 属于本提供者管理的非恒等空间时返回变换句柄；普通地形或不归本提供者管辖时返回 {@code null}
      */
     @Nullable ChunkTransform resolveChunk(@NotNull Level level, int chunkX, int chunkZ);
+
+    /**
+     * 获取指定空间的逻辑位姿（服务端主线程）。
+     * @param level 所在维度
+     * @param key 区块变换给出的空间标识
+     * @return 活动空间快照，缺失或未支持查询时为空
+     */
+    default @Nullable VoxelSpace snapshot(ServerLevel level, Object key) {
+        return null;
+    }
+
+    /**
+     * 枚举与世界包围盒相交的活动空间（服务端主线程）。
+     * @param level 所在维度
+     * @param bounds 世界包围盒，单位格
+     * @param result 每个空间调用一次的接收器
+     */
+    default void collectIntersecting(ServerLevel level, AABB bounds, Consumer<VoxelSpace> result) {
+    }
 
     /**
      * 可选钩子：为指定区块提供需要接收实时微体素操作/兜底同步包的玩家集合。

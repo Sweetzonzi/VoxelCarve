@@ -1,7 +1,10 @@
 package io.github.sweetzonzi.voxel_carve.compat.vs2;
 
+import io.github.sweetzonzi.voxel_carve.api.VoxelSpace;
 import io.github.sweetzonzi.voxel_carve.api.VoxelSpaceProvider;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -12,6 +15,8 @@ import org.valkyrienskies.core.api.ships.Ship;
 import org.valkyrienskies.core.api.ships.properties.ShipTransform;
 import org.valkyrienskies.core.api.world.ShipWorld;
 import org.valkyrienskies.mod.api.ValkyrienSkies;
+
+import java.util.function.Consumer;
 
 /**
  * Valkyrien Skies 2（1.20.1 Forge）可选内置 {@link VoxelSpaceProvider} 实现。
@@ -32,6 +37,41 @@ final class VS2SpaceProvider implements VoxelSpaceProvider {
     static final VS2SpaceProvider INSTANCE = new VS2SpaceProvider();
 
     private VS2SpaceProvider() {
+    }
+
+    @Override
+    public @Nullable VoxelSpace snapshot(ServerLevel level, Object key) {
+        ShipWorld world = ValkyrienSkies.getShipWorld(level);
+        if (world == null || !(key instanceof Long id)) return null;
+        Ship ship = world.getLoadedShips().getById(id);
+        if (ship == null || !ship.getChunkClaimDimension().equals(ValkyrienSkies.getDimensionId(level))) return null;
+        RenderPose pose = new RenderPose();
+        copyPose(ship.getTransform(), pose);
+        return new VoxelSpace(this, key, ValkyrienSkies.toMinecraft(ship.getWorldAABB()), pose);
+    }
+
+    @Override
+    public void collectIntersecting(ServerLevel level, AABB bounds, Consumer<VoxelSpace> result) {
+        for (Ship ship : ValkyrienSkies.getShipsIntersecting(level, ValkyrienSkies.toJOML(bounds))) {
+            VoxelSpace space = snapshot(level, ship.getId());
+            if (space != null) result.accept(space);
+        }
+    }
+
+    /**
+     * 读取船体变换（服务端主线程或客户端渲染线程）。
+     * @param transform 当前船体变换
+     * @param out 接收位姿的容器
+     */
+    private static void copyPose(ShipTransform transform, RenderPose out) {
+        Vector3dc worldPos = transform.getPositionInWorld();
+        Vector3dc localPivot = transform.getPositionInShip();
+        Quaterniondc rot = transform.getShipToWorldRotation();
+        Vector3dc scale = transform.getShipToWorldScaling();
+        out.setLocalPivot(localPivot.x(), localPivot.y(), localPivot.z())
+            .setWorldPos(worldPos.x(), worldPos.y(), worldPos.z())
+            .setRotation(rot.x(), rot.y(), rot.z(), rot.w())
+            .setScale(scale.x(), scale.y(), scale.z());
     }
 
     @Override
@@ -89,14 +129,7 @@ final class VS2SpaceProvider implements VoxelSpaceProvider {
                 : liveShip.getTransform();
             if (transform == null) return false;
 
-            Vector3dc worldPos = transform.getPositionInWorld();
-            Vector3dc localPivot = transform.getPositionInShip();
-            Quaterniondc rot = transform.getShipToWorldRotation();
-            Vector3dc scale = transform.getShipToWorldScaling();
-            out.setLocalPivot(localPivot.x(), localPivot.y(), localPivot.z())
-                .setWorldPos(worldPos.x(), worldPos.y(), worldPos.z())
-                .setRotation(rot.x(), rot.y(), rot.z(), rot.w())
-                .setScale(scale.x(), scale.y(), scale.z());
+            copyPose(transform, out);
             return true;
         }
 
